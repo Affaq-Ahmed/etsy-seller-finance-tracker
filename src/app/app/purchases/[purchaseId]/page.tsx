@@ -80,10 +80,10 @@ async function PurchaseContent({ params }: { params: Promise<{ purchaseId: strin
           <h2 id="supplier-refunds" className="text-lg font-semibold">Supplier refunds</h2>
           {detail.canRecordSupplierRefund ? <SecondaryLink href={`/app/purchases/${purchase.id}/refunds/new`}>Record supplier refund</SecondaryLink> : null}
         </div>
-        {detail.supplierRefundBlockedReason === 'MULTIPLE_ORDERS' ? <div className="mb-3"><Notice title="Covers more than one order">A supplier refund can be recorded only when a purchase covers exactly one order.</Notice></div> : null}
+        {detail.supplierRefundBlockedReason === 'MULTIPLE_ORDERS' && (purchase.effectiveStatus === 'CONFIRMED' || purchase.effectiveStatus === 'PARTIALLY_REFUNDED' || purchase.effectiveStatus === 'REFUNDED') ? <div className="mb-3"><Notice title="Covers more than one order">A supplier refund can be recorded only when a purchase covers exactly one order.</Notice></div> : null}
         <dl className="mb-3 grid max-w-md grid-cols-[1fr_auto] gap-x-6 gap-y-1 text-sm">
           <dt>Refunded so far</dt><dd className="text-right"><Amount value={purchase.supplierRefunded} currency={purchase.currency} /></dd>
-          <dt>Still refundable</dt><dd className="text-right"><Amount value={detail.refundableAmount} currency={purchase.currency} /></dd>
+          {purchase.effectiveStatus === 'CONFIRMED' || purchase.effectiveStatus === 'PARTIALLY_REFUNDED' || purchase.effectiveStatus === 'REFUNDED' ? <><dt>Still refundable</dt><dd className="text-right"><Amount value={detail.refundableAmount} currency={purchase.currency} /></dd></> : null}
         </dl>
         {detail.supplierRefunds.length === 0 ? <EmptyState>No supplier refunds recorded for this purchase.</EmptyState> : (
           <table className={TABLE_CLASS}>

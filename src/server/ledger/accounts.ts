@@ -172,7 +172,8 @@ export const REFUNDS_PAYABLE_ACCOUNT_NAME = 'Etsy Refunds Payable';
  *
  * Found by exact name, type and currency in the purchase currency; created once and audited inside the first
  * refund's transaction (idempotent and race-safe through the unique name/currency index). It fails closed on a
- * same-named account of another type, an inactive account, or several active ones.
+ * same-named account of another type, an inactive account, several active ones, or an active asset of that name
+ * whose role is not UNCLASSIFIED (QA-S3-01: a PAYONEER or BANK asset must not be debited).
  */
 export const SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME = 'Supplier Refunds Receivable';
 
@@ -192,8 +193,8 @@ export async function ensureSupplierRefundsReceivableAccount(scope: TenantScope,
     accounts = await find();
   }
   const [account] = accounts;
-  if (!account) {
-    throw unprocessable(UNAVAILABLE, `No active ${currency} ${SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME} asset account is available.`);
+  if (!account || account.accountRole !== 'UNCLASSIFIED') {
+    throw unprocessable(UNAVAILABLE, `No active ${currency} ${SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME} unclassified asset account is available.`);
   }
   if (accounts.length > 1) throw unprocessable(UNAVAILABLE, `More than one active ${currency} ${SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME} account exists.`);
   return account;

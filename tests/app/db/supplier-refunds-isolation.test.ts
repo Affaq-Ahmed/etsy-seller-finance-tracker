@@ -41,7 +41,7 @@ describe.skipIf(!hasTestDatabase)('supplier refunds tenant isolation', () => {
     const setup = await makeConfirmedPurchase(app, b);
     bPurchaseId = setup.purchase.purchase.id;
     bOrderId = setup.order.order.id;
-    bRefund = await makeSupplierRefund(app, b, bPurchaseId, { refundAmount: '11.11', refundDate: '2026-11-22' });
+    bRefund = await makeSupplierRefund(app, b, bPurchaseId, { refundAmount: '11.11', refundDate: '2026-11-22', externalReference: 'B-REF-1111' });
     bReversed = await makeSupplierRefund(app, b, bPurchaseId, { refundAmount: '2.22', refundDate: '2026-11-24' });
     await reverseSupplierRefund(app.db, b.tenant, bReversed.detail.supplierRefund.id, { reason: 'Setup reversal' });
     const own = await makeConfirmedPurchase(app, a);
@@ -218,7 +218,7 @@ describe.skipIf(!hasTestDatabase)('supplier refunds tenant isolation', () => {
       expect(await findSupplierRefundForUpdate(scope, bRefund.detail.supplierRefund.id)).toBeNull();
       expect(await findSupplierRefundDetailRow(scope, bRefund.detail.supplierRefund.id)).toBeNull();
       expect(await listSupplierRefundsForPurchase(scope, bPurchaseId)).toEqual([]);
-      expect(await findSupplierRefundByReference(scope, bPurchaseId, 'nope')).toBeNull();
+      expect(await findSupplierRefundByReference(scope, bPurchaseId, 'B-REF-1111')).toBeNull();
       expect(await findDuplicateSupplierRefund(scope, bPurchaseId, '11.1100', refundDate)).toBeNull();
       expect(await unreversedSupplierRefundTotal(scope, bPurchaseId)).toBe('0');
       expect((await supplierRefundSummaryByOrder(scope, [bOrderId])).size).toBe(0);
@@ -226,6 +226,7 @@ describe.skipIf(!hasTestDatabase)('supplier refunds tenant isolation', () => {
       expect(await findSupplierRefundDetailRow(own, bRefund.detail.supplierRefund.id)).toMatchObject({ id: bRefund.detail.supplierRefund.id, posted: true, reversed: false });
       expect(await listSupplierRefundsForPurchase(own, bPurchaseId)).toHaveLength(2);
       expect(await findDuplicateSupplierRefund(own, bPurchaseId, '11.1100', refundDate)).toBe(bRefund.detail.supplierRefund.id);
+      expect(await findSupplierRefundByReference(own, bPurchaseId, 'B-REF-1111')).toBe(bRefund.detail.supplierRefund.id);
       expect(await unreversedSupplierRefundTotal(own, bPurchaseId)).toBe('11.1100');
       expect((await supplierRefundSummaryByOrder(own, [bOrderId])).get(bOrderId)).toEqual({ supplierRefunds: '11.1100' });
     });

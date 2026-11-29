@@ -22,7 +22,7 @@ const LABELS = {
 
 /**
  * Records a supplier refund on one confirmed single-order purchase. The refund posts immediately (there is no draft).
- * A 409 duplicate review reveals the acknowledgement checkbox; changing the amount or the date clears it. A repeated
+ * A 409 duplicate review reveals the acknowledgement checkbox; changing the amount, the date or the reference clears it. A repeated
  * reference is a field error. A refund that would pass the purchase total refreshes the figures shown above the form.
  */
 export function SupplierRefundForm({ purchaseId, supplierName, currency, purchaseTotal, supplierRefunded, refundableAmount, defaultDate }: {
@@ -89,7 +89,6 @@ export function SupplierRefundForm({ purchaseId, supplierName, currency, purchas
         return;
       }
       setError(describeFailure(failure, LABELS));
-      if (failure.status === 422 && failure.code === 'SUPPLIER_REFUNDS_EXCEED_PURCHASE') router.refresh();
       if (failure.status === 409 || failure.status === 422) router.refresh();
       return;
     }
@@ -113,7 +112,7 @@ export function SupplierRefundForm({ purchaseId, supplierName, currency, purchas
           hint="Above zero, at most 2 decimals, and not more than the amount still refundable." />
         <DateField id="refundDate" name="refundDate" label="Refund date" required defaultValue={defaultDate} disabled={pending} onChange={clearDuplicate} />
         <TextField id="externalReference" name="externalReference" label="Supplier reference (optional)" maxLength={SUPPLIER_REFUND_REFERENCE_MAX_LENGTH}
-          pattern={SUPPLIER_REFUND_REFERENCE_INPUT_PATTERN} disabled={pending} onChange={() => setReferenceError(null)}
+          pattern={SUPPLIER_REFUND_REFERENCE_INPUT_PATTERN} disabled={pending} onChange={() => { setReferenceError(null); clearDuplicate(); }}
           hint="The supplier's refund ID. The same reference cannot be used twice on this purchase, even after a reversal." />
       </div>
       {referenceError ? <p role="alert" className="text-sm text-red-700 dark:text-red-400">{referenceError}</p> : null}

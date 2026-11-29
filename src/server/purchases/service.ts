@@ -157,11 +157,20 @@ export interface PurchaseDetail {
 
 function effectiveStatusOf(row: PurchaseListRow): PurchaseEffectiveStatus {
   if (row.reversed) return 'REVERSED';
-  if (row.status === 'CONFIRMED' || row.status === 'PARTIALLY_REFUNDED' || row.status === 'REFUNDED') {
-    return purchaseRefundState(parseDbMoney(row.totalAmount), parseDbMoney(row.supplierRefunded));
+  switch (row.status) {
+    case 'CONFIRMED':
+    case 'PARTIALLY_REFUNDED':
+    case 'REFUNDED':
+      return purchaseRefundState(parseDbMoney(row.totalAmount), parseDbMoney(row.supplierRefunded));
+    case 'DRAFT':
+      return 'DRAFT';
+    case 'CANCELLED':
+      return 'CANCELLED';
+    default: {
+      const unexpected: never = row.status;
+      throw new Error(`Unexpected purchase status ${String(unexpected)}`);
+    }
   }
-  if (row.status === 'DRAFT' || row.status === 'CANCELLED') return row.status;
-  return row.status as PurchaseEffectiveStatus;
 }
 
 export function toPurchaseView(row: PurchaseListRow, timeZone: string): PurchaseView {
@@ -212,7 +221,8 @@ export async function buildPurchaseDetail(scope: TenantScope, purchaseId: string
   const orderCount = new Set(lines.map((line) => line.orderId)).size;
   const refunded = parseDbMoney(row.supplierRefunded);
   const total = parseDbMoney(row.totalAmount);
-  const refundable = total > refunded ? total - refunded : BigInt(0);
+  // A draft, cancelled or reversed purchase cannot be refunded, so nothing is refundable.
+  const refundable = confirmed && total > refunded ? total - refunded : BigInt(0);
   const supplierRefunds = await listSupplierRefundsForPurchase(scope, purchaseId);
   return {
     purchase: toPurchaseView(row, timeZone),
@@ -233,7 +243,7 @@ export async function buildPurchaseDetail(scope: TenantScope, purchaseId: string
     canReverse: confirmed && refunded <= BigInt(0),
     reverseBlockedReason: confirmed && refunded > BigInt(0) ? 'HAS_SUPPLIER_REFUNDS' : null,
     canRecordSupplierRefund: confirmed && orderCount === 1 && refundable > BigInt(0),
-    supplierRefundBlockedReason: orderCount > 1 ? 'MULTIPLE_ORDERS' : null,
+    supplierRefundBlockedReason: confirmed && orderCount > 1 ? 'MULTIPLE_ORDERS' : null,
   };
 }
 

@@ -1,4 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { parseDbMoney } from '@/lib/money';
+import { DomainError } from '@/server/domain/errors';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import * as schema from '@/db/schema';
 import type postgres from 'postgres';
@@ -286,10 +288,15 @@ describe.skipIf(!hasTestDatabase)('supplier refund locks', () => {
       const results = await Promise.allSettled(['2026-11-23', '2026-11-24', '2026-11-25'].map((refundDate) =>
         createSupplierRefund(app.db, user.tenant, input(purchase.purchase.id, { refundAmount: '20.00', refundDate }))));
       const won = results.filter((result) => result.status === 'fulfilled');
-      expect(won.length).toBeGreaterThan(0);
-      expect(won.length).toBeLessThan(3);
+      expect(won).toHaveLength(1);
+      for (const result of results) {
+        if (result.status === 'rejected') {
+          expect(result.reason).toBeInstanceOf(DomainError);
+          expect(result.reason).toMatchObject({ code: 'SUPPLIER_REFUNDS_EXCEED_PURCHASE' });
+        }
+      }
       const [sum] = await raw`SELECT coalesce(sum(refund_amount), 0)::text AS total FROM supplier_refunds WHERE supplier_purchase_id = ${purchase.purchase.id}`;
-      expect(Number(sum?.total)).toBeLessThanOrEqual(25.25);
+      expect(parseDbMoney(String(sum?.total)) <= parseDbMoney('25.25')).toBe(true);
       expect(await deadlockCount(raw) - before).toBe(0);
     });
 
@@ -306,8 +313,12 @@ describe.skipIf(!hasTestDatabase)('supplier refund locks', () => {
           createRefund(app.db, user.tenant, { orderId: order.order.id, refundType: 'PARTIAL', refundAmount: '1.00', refundDate: '2026-11-24' }),
           createExpense(app.db, user.tenant, { expenseType: 'DIRECT', orderId: order.order.id, categoryType: 'SHIPPING', amount: '1.00', expenseDate: '2026-11-24' }),
         ]);
+        const legal = new Set(['PURCHASE_HAS_SUPPLIER_REFUNDS', 'PURCHASE_REVERSED', 'ORDER_HAS_REFUNDS', 'ORDER_CANCELLED', 'SUPPLIER_REFUNDS_EXCEED_PURCHASE', 'POSSIBLE_DUPLICATE_SUPPLIER_REFUND']);
         for (const result of results) {
-          if (result.status === 'rejected') expect(result.reason, `round ${round}`).toMatchObject({ code: expect.any(String) });
+          if (result.status === 'rejected') {
+            expect(result.reason, `round ${round}`).toBeInstanceOf(DomainError);
+            expect(legal.has((result.reason as DomainError).code), `round ${round}: ${(result.reason as DomainError).code}`).toBe(true);
+          }
         }
       }
       const violations = await raw`

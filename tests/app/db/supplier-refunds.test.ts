@@ -10,7 +10,7 @@ import { NO_STORE } from '@/server/http/responses';
 import { changeOrderStatus, getOrderDetail, listOrders } from '@/server/orders/service';
 import { cancelDraftPurchase, confirmPurchase, createPurchase, getPurchaseDetail, reversePurchase } from '@/server/purchases/service';
 import { createRefund } from '@/server/refunds/service';
-import { createSupplierRefundInTransaction, reverseSupplierRefund } from '@/server/supplier-refunds/service';
+import { createSupplierRefund, createSupplierRefundInTransaction, reverseSupplierRefund } from '@/server/supplier-refunds/service';
 import { getPostgresErrorCode, PG_UNIQUE_VIOLATION } from '@/server/db/errors';
 import { hasTestDatabase } from '../support/database';
 import { apiRequest, apiRoutes, callRoute, createTestApp, registerAndOnboard, type OnboardedUser } from '../support/app';
@@ -272,6 +272,10 @@ describe.skipIf(!hasTestDatabase)('supplier refunds', () => {
       })).rejects.toThrow('rollback');
       expect(getPostgresErrorCode(violation)).toBe(PG_UNIQUE_VIOLATION);
       expect(() => mapSupplierRefundConflict(violation)).toThrow(expect.objectContaining({ kind: 'conflict', code: 'DUPLICATE_SUPPLIER_REFUND_REFERENCE', fields: ['externalReference'] }));
+      // The same real 23505, thrown from the transaction boundary, is mapped by createSupplierRefund itself.
+      const fakeDb = { transaction: async () => { throw violation; } };
+      await expect(createSupplierRefund(fakeDb as never, user.tenant, { purchaseId, refundAmount: '1.00', refundDate: SUPPLIER_REFUND_DATE, externalReference: 'BACKSTOP-REF' }))
+        .rejects.toMatchObject({ kind: 'conflict', code: 'DUPLICATE_SUPPLIER_REFUND_REFERENCE', fields: ['externalReference'] });
       expect(Number((await raw`SELECT count(*)::int AS n FROM supplier_refunds WHERE external_reference = 'BACKSTOP-REF'`)[0]?.n)).toBe(0);
     });
 
@@ -296,7 +300,7 @@ describe.skipIf(!hasTestDatabase)('supplier refunds', () => {
       expect((await createViaApi(body(purchase.purchase.id, { refundAmount: '3.00', refundDate: '2026-11-28' }))).status).toBe(201);
     });
 
-    it('fails closed on the receivable and on supplier cost accounts, and rolls back an occupied journal key', async () => {
+    it('fails closed on the receivable and on supplier cost accounts', async () => {
       const blocked = await registerAndOnboard(app, 'Blocked Accounts Shop', 'srefunds-blocked');
       const { purchase } = await makeConfirmedPurchase(app, blocked);
       const accountId = blocked.tenant.accountId;
@@ -328,7 +332,19 @@ describe.skipIf(!hasTestDatabase)('supplier refunds', () => {
       const twoBefore = await tenantRowCounts(raw, two.tenant.accountId);
       await expect(makeSupplierRefund(app, two, twoPurchase.purchase.purchase.id)).rejects.toMatchObject({ code: 'LEDGER_ACCOUNT_UNAVAILABLE' });
       expect(await tenantRowCounts(raw, two.tenant.accountId)).toEqual(twoBefore);
+    });
 
+    it.each(['PAYONEER', 'BANK'] as const)('refuses an active Supplier Refunds Receivable asset whose role is %s and debits nothing', async (role) => {
+      const tenant = await registerAndOnboard(app, `${role} Receivable Shop`, `srefunds-role-${role.toLowerCase()}`);
+      const { purchase } = await makeConfirmedPurchase(app, tenant);
+      const [blocker] = await raw`INSERT INTO financial_accounts(account_id, name, account_type, account_role, currency)
+        VALUES (${tenant.tenant.accountId}, 'Supplier Refunds Receivable', 'ASSET', ${role}, 'USD') RETURNING id`;
+      const before = await tenantRowCounts(raw, tenant.tenant.accountId);
+      await expect(makeSupplierRefund(app, tenant, purchase.purchase.id)).rejects.toMatchObject({ code: 'LEDGER_ACCOUNT_UNAVAILABLE' });
+      expect(await tenantRowCounts(raw, tenant.tenant.accountId)).toEqual(before);
+      const [debits] = await raw`SELECT coalesce(sum(l.debit_amount), 0)::text AS debit FROM journal_lines l WHERE l.financial_account_id = ${blocker?.id}`;
+      expect(parseDbMoney(String(debits?.debit))).toBe(BigInt(0));
+      expect(Number((await raw`SELECT count(*)::int AS n FROM supplier_refunds WHERE account_id = ${tenant.tenant.accountId}`)[0]?.n)).toBe(0);
     });
 
     it('a transaction rolled back after the refund was recorded leaves no refund, journal, audit row or receivable', async () => {
@@ -399,6 +415,59 @@ describe.skipIf(!hasTestDatabase)('supplier refunds', () => {
       expect(audit?.before_data).toEqual({ journalEntryId: entries.find((entry) => entry.source_event === 'INITIAL')?.id });
       expect(audit?.after_data).toEqual({ reversalEntryId: reversal?.id, reason: 'Supplier cancelled the line' });
       expect((await getOrderDetail(app.db, user.tenant, order.order.id)).profit.supplierRefunds).toBe('0.00');
+    });
+
+    it('returns 0.00 refundable on a draft and on a reversed purchase', async () => {
+      const { order, purchase } = await makeConfirmedPurchase(app, user);
+      const item = order.items[0];
+      if (!item) throw new Error('order has no item');
+      const draft = await createPurchase(app.db, user.tenant, {
+        supplierId: purchase.purchase.supplierId, purchaseDate: PURCHASE_DATE,
+        lines: [{ orderItemId: item.id, quantity: 1, unitCost: '4.00' }],
+      });
+      expect((await getPurchaseDetail(app.db, user.tenant, draft.purchase.id)).refundableAmount).toBe('0.00');
+      const reversed = await makeConfirmedPurchase(app, user);
+      await reversePurchase(app.db, user.tenant, reversed.purchase.purchase.id, { reason: 'Nothing left to refund' });
+      const after = await getPurchaseDetail(app.db, user.tenant, reversed.purchase.purchase.id);
+      expect(after.purchase.effectiveStatus).toBe('REVERSED');
+      expect(after.refundableAmount).toBe('0.00');
+    });
+
+    it('a raw unposted refund at the full total does not count, does not block a real refund, and does not block reversing the purchase', async () => {
+      const { purchase } = await makeConfirmedPurchase(app, user);
+      const rawId = randomUUID();
+      await raw`INSERT INTO supplier_refunds(id, account_id, supplier_purchase_id, refund_date, refund_amount, currency)
+        VALUES (${rawId}, ${tenantId()}, ${purchase.purchase.id}, now(), 25.25, 'USD')`;
+      const before = await getPurchaseDetail(app.db, user.tenant, purchase.purchase.id);
+      expect(before.purchase.supplierRefunded).toBe('0.00');
+      expect(before.refundableAmount).toBe('25.25');
+      const created = await makeSupplierRefund(app, user, purchase.purchase.id, { refundAmount: '1.00', refundDate: '2026-11-24' });
+      expect((await getPurchaseDetail(app.db, user.tenant, purchase.purchase.id)).purchase.supplierRefunded).toBe('1.00');
+      await reverseSupplierRefund(app.db, user.tenant, created.detail.supplierRefund.id, { reason: 'The unposted row must not block this' });
+      const reversed = await reversePurchase(app.db, user.tenant, purchase.purchase.id, { reason: 'The unposted row must not block this' });
+      expect(reversed.alreadyReversed).toBe(false);
+      expect(reversed.detail.purchase.effectiveStatus).toBe('REVERSED');
+    });
+
+    it('a reversed purchase with a raw posted unreversed refund still answers alreadyReversed', async () => {
+      const { purchase } = await makeConfirmedPurchase(app, user);
+      await reversePurchase(app.db, user.tenant, purchase.purchase.id, { reason: 'Reversed first' });
+      const refundId = randomUUID();
+      const entryId = randomUUID();
+      const [cost] = await raw`SELECT id FROM financial_accounts WHERE account_id = ${tenantId()} AND account_role = 'SUPPLIER_COST' AND currency = 'USD' AND is_active = true`;
+      const [asset] = await raw`SELECT id FROM financial_accounts WHERE account_id = ${tenantId()} AND account_role = 'PAYONEER' AND currency = 'USD' AND is_active = true`;
+      await raw.begin(async (tx) => {
+        await tx`INSERT INTO supplier_refunds(id, account_id, supplier_purchase_id, refund_date, refund_amount, currency)
+          VALUES (${refundId}, ${tenantId()}, ${purchase.purchase.id}, now(), 1, 'USD')`;
+        await tx`INSERT INTO journal_entries(id, account_id, source_type, source_id, source_event, currency, transaction_date, idempotency_key)
+          VALUES (${entryId}, ${tenantId()}, 'supplier_refund', ${refundId}, 'INITIAL', 'USD', now(), ${`supplier_refund:${refundId}:INITIAL`})`;
+        await tx`INSERT INTO journal_lines(account_id, journal_entry_id, financial_account_id, debit_amount, credit_amount, currency)
+          VALUES (${tenantId()}, ${entryId}, ${asset?.id}, 1, 0, 'USD'),
+                 (${tenantId()}, ${entryId}, ${cost?.id}, 0, 1, 'USD')`;
+        await tx`UPDATE journal_entries SET status = 'FINALIZED', finalized_at = now() WHERE id = ${entryId}`;
+      });
+      const again = await reversePurchase(app.db, user.tenant, purchase.purchase.id, { reason: 'Repeat' });
+      expect(again.alreadyReversed).toBe(true);
     });
 
     it('refuses to reverse a purchase that still has an unreversed supplier refund, and allows it once the refund is reversed', async () => {

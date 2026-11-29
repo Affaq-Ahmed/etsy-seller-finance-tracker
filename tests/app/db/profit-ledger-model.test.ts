@@ -37,8 +37,8 @@ function mulberry32(seed: number) {
   };
 }
 
-/** 100 before customer refunds, 160 after them. Raised to 220 so supplier-refund operations do not dilute the existing per-seed minimums. */
-const STEPS = 220;
+/** 100 before customer refunds, 160 after them, 220 with supplier refunds. Raised to 300 once forced step-40/75 operations stopped counting toward the random-path minimums. */
+const STEPS = 300;
 const CANCEL_FROM_STEP = 50;
 /** At this step an order that is still open is brought to CANCELLED (reversing its refunds first), so every seed reaches the post-cancel rejections. */
 const CHECKPOINT_STEP = 75;
@@ -187,17 +187,22 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
       await confirmPurchase(app.db, user.tenant, created.purchase.id);
       target = { id: created.purchase.id, state: 'CONFIRMED', reversed: false, lines };
       purchases.push(target);
-      count('create');
-      count('confirm');
+      // Helper purchases are not random operations, so they do not count toward the per-seed purchase minimums.
+      count('forced-create');
+      count('forced-confirm');
       return target;
     };
-    /** Records a supplier refund, or counts a cap refusal when the amount would pass the purchase total. */
-    const recordSupplierRefund = async (step: number, purchase: ModelPurchase, amount: Money, date: string) => {
+    /**
+     * Records a supplier refund, or counts a cap refusal when the amount would pass the purchase total.
+     * `forced` marks the deterministic steps 40 and 75, which must not satisfy the random-path minimums.
+     */
+    const recordSupplierRefund = async (step: number, purchase: ModelPurchase, amount: Money, date: string, forced = false) => {
+      const tally = (kind: string) => count(forced ? `forced-${kind}` : kind);
       const refunded = purchaseRefunded(supplierRefunds, purchase.id);
       const request = { purchaseId: purchase.id, refundAmount: formatMoney(amount), refundDate: date };
       if (refunded + amount > total(purchase)) {
         await expect(createSupplierRefund(app.db, user.tenant, request), `seed ${seed}, step ${step}: over the purchase total`).rejects.toMatchObject({ code: 'SUPPLIER_REFUNDS_EXCEED_PURCHASE' });
-        count('rejected-supplier-refund');
+        tally('rejected-supplier-refund');
         coverage.capRefusals++;
         return;
       }
@@ -207,7 +212,7 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
       }
       const created = await createSupplierRefund(app.db, user.tenant, { ...request, ...(duplicate ? { acknowledgePossibleDuplicate: true } : {}) });
       supplierRefunds.push({ id: created.detail.supplierRefund.id, purchaseId: purchase.id, amount, date, reversed: false });
-      count('create-supplier-refund');
+      tally('create-supplier-refund');
       if (orderCancelled) coverage.supplierRefundsAfterCancellation++;
     };
 
@@ -215,16 +220,16 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
       if (step === 40) {
         // Deterministic, before any cancellation: a confirmed purchase, two refunds, a cap refusal and a refused reversal.
         const purchase = await ensureConfirmedPurchase();
-        await recordSupplierRefund(step, purchase, money(100), '2026-11-22');
-        await recordSupplierRefund(step, purchase, money(200), '2026-11-24');
-        await recordSupplierRefund(step, purchase, total(purchase), '2026-11-25');
+        await recordSupplierRefund(step, purchase, money(100), '2026-11-22', true);
+        await recordSupplierRefund(step, purchase, money(200), '2026-11-24', true);
+        await recordSupplierRefund(step, purchase, total(purchase), '2026-11-25', true);
         await expect(reversePurchase(app.db, user.tenant, purchase.id, { reason: `model step ${step}` }), `seed ${seed}, step ${step}: reverse with refunds`).rejects.toMatchObject({ code: 'PURCHASE_HAS_SUPPLIER_REFUNDS' });
-        count('rejected-reverse');
+        count('forced-rejected-reverse');
         const first = supplierRefunds.find((refund) => refund.purchaseId === purchase.id && !refund.reversed);
         if (first) {
           await reverseSupplierRefund(app.db, user.tenant, first.id, { reason: `model step ${step}` });
           first.reversed = true;
-          count('reverse-supplier-refund');
+          count('forced-reverse-supplier-refund');
         }
         await verify(step, 'supplier refund checkpoint');
         continue;
@@ -248,7 +253,7 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
           .rejects.toMatchObject({ code: 'ORDER_CANCELLED' });
         count('rejected-refund');
         const refundablePurchase = purchases.find((purchase) => purchase.state === 'CONFIRMED' && !purchase.reversed && refundableOf(purchase) >= money(100));
-        if (refundablePurchase) await recordSupplierRefund(step, refundablePurchase, money(100), '2026-11-26');
+        if (refundablePurchase) await recordSupplierRefund(step, refundablePurchase, money(100), '2026-11-26', true);
         await verify(step, 'checkpoint');
         continue;
       }
@@ -258,7 +263,7 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
         'create', 'create', 'confirm', 'confirm', 'cancel', 'reverse', 'cancel-order',
         'create-expense', 'create-expense', 'confirm-expense', 'confirm-expense', 'void-expense', 'reverse-expense',
         'create-refund', 'create-refund', 'reverse-refund',
-        'create-supplier-refund', 'create-supplier-refund', 'reverse-supplier-refund',
+        'create-supplier-refund', 'create-supplier-refund', 'create-supplier-refund', 'reverse-supplier-refund',
       ].filter((kind) => kind !== 'cancel-order' || step >= CANCEL_FROM_STEP);
       const operation = purchases.length === 0 ? 'create' : pick(pool);
       if (operation === 'create-expense') {
@@ -303,8 +308,9 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
         const room = refundableOf(target);
         const repeatable = supplierRefunds.filter((refund) => refund.purchaseId === target.id && !refund.reversed);
         const repeat = repeatable.length > 0 && random() < 1 / 8 ? pick(repeatable) : undefined;
-        const ceiling = room + room * BigInt(30) / BigInt(100);
-        const amount = repeat?.amount ?? money(1 + Math.floor(random() * Math.max(1, Number(ceiling / BigInt(100)))));
+        // One draw in three is one cent over what is still refundable, so the random path produces cap refusals as well as recorded refunds.
+        const within = money(1 + Math.floor(random() * Math.max(1, Number(room / BigInt(100)))));
+        const amount = repeat?.amount ?? (random() < 1 / 3 ? room + money(1) : within > room ? room : within);
         await recordSupplierRefund(step, target, amount, repeat?.date ?? pick(['2026-11-22', '2026-11-24'] as const));
       } else if (operation === 'reverse-supplier-refund') {
         const candidates = supplierRefunds.filter((refund) => !refund.reversed);
