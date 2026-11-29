@@ -55,7 +55,7 @@ describe.skipIf(!hasTestDatabase)('cancelled orders (D9)', () => {
       expect(after.order.status).toBe('CANCELLED');
       expect(after.profit).toEqual({
         netPayable: '100.00', revenue: '0.00', revenueExcluded: true, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00',
-        directProfit: '0.00', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        directProfit: '0.00', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
       const api = await (await callRoute(routes.orders.get, apiRequest(app, `/api/v1/orders/${order.order.id}`, { cookie: user.cookie }), { orderId: order.order.id })).json();
       expect(api.profit).toMatchObject({ revenue: '0.00', revenueExcluded: true });

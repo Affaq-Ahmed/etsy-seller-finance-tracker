@@ -58,7 +58,7 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
       expect(await journalOfExpense(raw, tenantId(), created.expense.id)).toHaveLength(1);
       expect((await detail(order)).profit).toEqual({
         netPayable: '100.00', revenue: '0.00', revenueExcluded: true, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
-        confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfit: '-4.25', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfit: '-4.25', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 

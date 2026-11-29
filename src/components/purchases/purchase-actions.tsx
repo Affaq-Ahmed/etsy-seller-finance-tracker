@@ -27,7 +27,14 @@ export function PurchaseActions({ purchaseId, totalLabel, canConfirm, canCancel,
     setPending(false);
     if (!result.ok) {
       if (result.failure.status === 401) router.push(SIGN_IN_PATH);
-      else setError(describeFailure(result.failure, { reason: 'Reason' }));
+      else {
+        setError(describeFailure(result.failure, { reason: 'Reason' }));
+        // 409: the purchase changed elsewhere (for example a supplier refund appeared). Close the panel and re-render.
+        if (result.failure.status === 409) {
+          setStep(null);
+          router.refresh();
+        }
+      }
       return;
     }
     setStep(null);
@@ -70,7 +77,7 @@ export function PurchaseActions({ purchaseId, totalLabel, canConfirm, canCancel,
       {step === 'reverse' ? (
         <form onSubmit={onReverse} className="flex flex-col gap-2 rounded-md border border-amber-700 p-3 text-sm dark:border-amber-400">
           <p>Reversing posts the exact opposite entry and removes this cost from profit. The original entry is kept. Record a corrected purchase afterwards if needed.</p>
-          <TextAreaField id="reverse-reason" name="reason" label="Reason (required)" required maxLength={500} />
+          <TextAreaField id="reverse-reason" name="reason" label="Reason (required)" required maxLength={500} disabled={pending} />
           <div className="flex gap-2">
             <button type="submit" className={SMALL_BUTTON} disabled={pending}>{pending ? 'Reversing…' : 'Reverse purchase'}</button>
             <button type="button" className={SMALL_BUTTON} onClick={() => setStep(null)}>Back</button>

@@ -1,6 +1,8 @@
 import 'server-only';
 import { sql } from 'drizzle-orm';
-import { expenseIsReversedSql, purchaseIsReversedSql, refundIsPostedSql, refundIsReversedSql } from './journal';
+import {
+  expenseIsReversedSql, purchaseIsReversedSql, refundIsPostedSql, refundIsReversedSql, supplierRefundIsPostedSql, supplierRefundIsReversedSql,
+} from './journal';
 import type { TenantScope } from './tenant-scope';
 
 /**
@@ -11,8 +13,10 @@ import type { TenantScope } from './tenant-scope';
  *  - draftCost: lines of DRAFT purchases, shown separately and never counted.
  *
  * Cancelled purchases and reversed purchases contribute to neither.
- * Purchase statuses PARTIALLY_REFUNDED and REFUNDED are counted at full cost
- * here; supplier refunds (a later Phase 2b slice) must subtract refund amounts in this query.
+ * Confirmed cost stays gross. Supplier refunds are subtracted by the separate
+ * `supplierRefundSummaryByOrder` (joining them here would fan out per line).
+ * Purchase statuses PARTIALLY_REFUNDED and REFUNDED, which the application never
+ * writes, are still counted at full cost; the refund query does not read status.
  */
 export interface OrderCostSummary {
   readonly confirmedCost: string;
@@ -111,4 +115,44 @@ export async function refundSummaryByOrder(scope: TenantScope, orderIds: readonl
     WHERE r.account_id = ${tenant}::uuid AND r.order_id IN (${ids})
     GROUP BY r.order_id`);
   return new Map([...rows].map((row) => [row.order_id, { unreversedRefunds: row.unreversed_refunds, unreversedCount: Number(row.unreversed_count) }]));
+}
+
+/**
+ * Supplier refunds per order, as exact NUMERIC text (no rounding anywhere).
+ *
+ * Sums `refund_amount` of supplier refunds that have a FINALIZED INITIAL `supplier_refund` entry and no finalized
+ * reversal. A refund row has no status, and the purchase's stored status is ignored, so the ledger is the only source.
+ *
+ * The order is the purchase's single order: purchase lines are grouped by purchase and kept only when
+ * `count(DISTINCT order_id) = 1` (HAVING), then the requested order IDs are applied. A purchase that covers several
+ * orders (raw SQL only; the application refuses them) is attributed to no order. Grouping by purchase before summing
+ * refunds means several lines of the same order do not multiply a refund (no fan-out). Every table is constrained to
+ * the session tenant. This is a separate query from the cost, expense and customer-refund aggregates.
+ */
+export interface OrderSupplierRefundSummary {
+  readonly supplierRefunds: string;
+}
+
+export async function supplierRefundSummaryByOrder(scope: TenantScope, orderIds: readonly string[]): Promise<Map<string, OrderSupplierRefundSummary>> {
+  if (orderIds.length === 0) return new Map();
+  const tenant = scope.tenant.accountId;
+  const ids = sql.join(orderIds.map((id) => sql`${id}::uuid`), sql`, `);
+  const rows = await scope.executor.execute<{ order_id: string; supplier_refunds: string }>(sql`
+    SELECT single_order.order_id AS order_id,
+      coalesce(sum(sr.refund_amount) FILTER (
+        WHERE ${supplierRefundIsPostedSql(sql.raw('sr.account_id'), sql.raw('sr.id'))}
+          AND NOT ${supplierRefundIsReversedSql(sql.raw('sr.account_id'), sql.raw('sr.id'))}), 0)::text AS supplier_refunds
+    FROM supplier_refunds sr
+    JOIN (
+      SELECT spi.account_id AS account_id, spi.supplier_purchase_id AS supplier_purchase_id,
+        min(oi.order_id::text)::uuid AS order_id
+      FROM supplier_purchase_items spi
+      JOIN order_items oi ON oi.account_id = spi.account_id AND oi.id = spi.order_item_id
+      WHERE spi.account_id = ${tenant}::uuid AND oi.account_id = ${tenant}::uuid
+      GROUP BY spi.account_id, spi.supplier_purchase_id
+      HAVING count(DISTINCT oi.order_id) = 1
+    ) single_order ON single_order.account_id = sr.account_id AND single_order.supplier_purchase_id = sr.supplier_purchase_id
+    WHERE sr.account_id = ${tenant}::uuid AND single_order.order_id IN (${ids})
+    GROUP BY single_order.order_id`);
+  return new Map([...rows].map((row) => [row.order_id, { supplierRefunds: row.supplier_refunds }]));
 }

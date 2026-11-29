@@ -1,7 +1,8 @@
 import 'server-only';
 import { z } from 'zod';
 import { compareCalendarDates, instantToZonedDate, zonedDateToInstant } from '@/lib/dates';
-import { formatDbMoney, parseMoneyInput, toDbMoney } from '@/lib/money';
+import { formatDbMoney, parseDbMoney, parseMoneyInput, toDbMoney } from '@/lib/money';
+import { purchaseRefundState } from '@/lib/supplier-refunds';
 import type { Database } from '@/server/db/client';
 import type { TenantContext } from '@/server/auth/tenant-context';
 import { loadBusinessContext, resolveRecordCurrency } from '@/server/business/context';
@@ -12,7 +13,7 @@ import {
 import {
   deleteOrderItems, findReferencedItemIds, insertOrderItems, listOrderItems, listOrderItemsForOrders, type OrderItemRow,
 } from '@/server/dal/order-items';
-import { expenseSummaryByOrder, costSummaryByOrder, refundSummaryByOrder } from '@/server/dal/order-profit';
+import { expenseSummaryByOrder, costSummaryByOrder, refundSummaryByOrder, supplierRefundSummaryByOrder } from '@/server/dal/order-profit';
 import { listExpensesForOrder } from '@/server/dal/expenses';
 import { earliestUnreversedRefundDate, listRefundsForOrder } from '@/server/dal/refunds';
 import { effectiveRefundStatusOf } from '@/server/refunds/service';
@@ -168,18 +169,23 @@ export function toOrderView(row: OrderRow, timeZone: string): OrderView {
   };
 }
 
-function effectivePurchaseStatus(status: string, reversed: boolean): string {
-  return reversed ? 'REVERSED' : status;
+function effectivePurchaseStatus(status: string, reversed: boolean, totalAmount: string, supplierRefunded: string): string {
+  if (reversed) return 'REVERSED';
+  if (status === 'CONFIRMED' || status === 'PARTIALLY_REFUNDED' || status === 'REFUNDED') {
+    return purchaseRefundState(parseDbMoney(totalAmount), parseDbMoney(supplierRefunded));
+  }
+  return status;
 }
 
 /** Shared by reads and by mutations that return the updated order from inside their transaction. */
 export async function buildOrderDetail(scope: TenantScope, order: OrderRow, timeZone: string): Promise<OrderDetail> {
-  const [items, referenced, costs, expenseTotals, refundTotals, purchases, expenses, refunds] = await Promise.all([
+  const [items, referenced, costs, expenseTotals, refundTotals, supplierRefundTotals, purchases, expenses, refunds] = await Promise.all([
     listOrderItems(scope, order.id),
     findReferencedItemIds(scope, order.id),
     costSummaryByOrder(scope, [order.id]),
     expenseSummaryByOrder(scope, [order.id]),
     refundSummaryByOrder(scope, [order.id]),
+    supplierRefundSummaryByOrder(scope, [order.id]),
     listPurchasesForOrder(scope, order.id),
     listExpensesForOrder(scope, order.id),
     listRefundsForOrder(scope, order.id),
@@ -192,14 +198,14 @@ export async function buildOrderDetail(scope: TenantScope, order: OrderRow, time
   return {
     order: toOrderView(order, timeZone),
     items: items.map((item) => toOrderItemView(item, lockedIds.has(item.id))),
-    profit: buildOrderProfit(order.netPayableAmount, costs.get(order.id), expenseTotals.get(order.id), refundSummary, order.status),
+    profit: buildOrderProfit(order.netPayableAmount, costs.get(order.id), expenseTotals.get(order.id), refundSummary, order.status, supplierRefundTotals.get(order.id)),
     purchases: purchases.map((purchase) => ({
       purchaseId: purchase.purchaseId,
       supplierName: purchase.supplierName,
       supplierOrderReference: purchase.supplierOrderReference,
       purchaseDate: purchase.purchaseDate ? instantToZonedDate(purchase.purchaseDate, timeZone) : null,
       orderTotal: formatDbMoney(purchase.orderTotal),
-      effectiveStatus: effectivePurchaseStatus(purchase.status, purchase.reversed),
+      effectiveStatus: effectivePurchaseStatus(purchase.status, purchase.reversed, purchase.totalAmount, purchase.supplierRefunded),
     })),
     expenses: expenses.map((expense) => ({
       expenseId: expense.id,
@@ -296,15 +302,16 @@ export async function listOrders(db: Database, tenant: TenantContext, request: P
   const business = await loadBusinessContext(db, tenant);
   const [rows, total] = await Promise.all([listOrderRows(scope, request), countOrders(scope)]);
   const ids = rows.map((row) => row.id);
-  const [items, costs, expenseTotals, refundTotals] = await Promise.all([
+  const [items, costs, expenseTotals, refundTotals, supplierRefundTotals] = await Promise.all([
     listOrderItemsForOrders(scope, ids), costSummaryByOrder(scope, ids), expenseSummaryByOrder(scope, ids), refundSummaryByOrder(scope, ids),
+    supplierRefundSummaryByOrder(scope, ids),
   ]);
   const itemCounts = new Map<string, number>();
   for (const item of items) itemCounts.set(item.orderId, (itemCounts.get(item.orderId) ?? 0) + 1);
   return toPage(rows.map((row) => ({
     ...toOrderView(row, business.timeZone),
     itemCount: itemCounts.get(row.id) ?? 0,
-    profit: buildOrderProfit(row.netPayableAmount, costs.get(row.id), expenseTotals.get(row.id), refundTotals.get(row.id), row.status),
+    profit: buildOrderProfit(row.netPayableAmount, costs.get(row.id), expenseTotals.get(row.id), refundTotals.get(row.id), row.status, supplierRefundTotals.get(row.id)),
   })), request, total);
 }
 

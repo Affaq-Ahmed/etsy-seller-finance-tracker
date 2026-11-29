@@ -1,7 +1,7 @@
 import 'server-only';
 import { and, asc, eq, inArray, ne, sql } from 'drizzle-orm';
 import { orderItems, orders, supplierPurchaseItems, supplierPurchases } from '@/db/schema';
-import { purchaseIsReversedSql } from './journal';
+import { purchaseIsReversedSql, purchaseUnreversedSupplierRefundsSql } from './journal';
 import type { TenantInsert, TenantRow, TenantScope } from './tenant-scope';
 
 export type PurchaseItemRow = TenantRow<typeof supplierPurchaseItems>;
@@ -69,17 +69,23 @@ export interface OrderPurchaseRow {
   readonly supplierOrderReference: string | null;
   readonly reversed: boolean;
   readonly orderTotal: string;
+  /** The purchase's own total (not this order's share), as exact NUMERIC text. */
+  readonly totalAmount: string;
+  /** Posted, unreversed supplier refunds of the purchase, as exact NUMERIC text. */
+  readonly supplierRefunded: string;
 }
 
 export async function listPurchasesForOrder(scope: TenantScope, orderId: string): Promise<OrderPurchaseRow[]> {
   const rows = await scope.executor.execute<{
     purchase_id: string; supplier_name: string; status: OrderPurchaseRow['status']; purchase_date: string | null;
-    supplier_order_reference: string | null; reversed: boolean; order_total: string;
+    supplier_order_reference: string | null; reversed: boolean; order_total: string; total_amount: string; supplier_refunded: string;
   }>(sql`
     SELECT sp.id AS purchase_id, s.name AS supplier_name, sp.status AS status, to_json(sp.purchase_date) #>> '{}' AS purchase_date,
       sp.supplier_order_reference AS supplier_order_reference,
       ${purchaseIsReversedSql(sql.raw('sp.account_id'), sql.raw('sp.id'))} AS reversed,
-      sum(spi.total_cost)::text AS order_total
+      sum(spi.total_cost)::text AS order_total,
+      sp.total_amount::text AS total_amount,
+      ${purchaseUnreversedSupplierRefundsSql(sql.raw('sp.account_id'), sql.raw('sp.id'))} AS supplier_refunded
     FROM supplier_purchase_items spi
     JOIN order_items oi ON oi.account_id = spi.account_id AND oi.id = spi.order_item_id
     JOIN supplier_purchases sp ON sp.account_id = spi.account_id AND sp.id = spi.supplier_purchase_id
@@ -87,13 +93,13 @@ export async function listPurchasesForOrder(scope: TenantScope, orderId: string)
     WHERE spi.account_id = ${scope.tenant.accountId}::uuid AND oi.account_id = ${scope.tenant.accountId}::uuid
       AND sp.account_id = ${scope.tenant.accountId}::uuid AND s.account_id = ${scope.tenant.accountId}::uuid
       AND oi.order_id = ${orderId}::uuid
-    GROUP BY sp.id, s.name, sp.status, sp.purchase_date, sp.supplier_order_reference, sp.account_id
+    GROUP BY sp.id, s.name, sp.status, sp.purchase_date, sp.supplier_order_reference, sp.account_id, sp.total_amount
     ORDER BY sp.created_at DESC, sp.id DESC`);
   return [...rows].map((row) => ({
     purchaseId: row.purchase_id, supplierName: row.supplier_name, status: row.status,
     // Raw SQL bypasses column mapping: the instant arrives as ISO-8601 text.
     purchaseDate: row.purchase_date === null ? null : new Date(row.purchase_date), supplierOrderReference: row.supplier_order_reference,
-    reversed: row.reversed, orderTotal: row.order_total,
+    reversed: row.reversed, orderTotal: row.order_total, totalAmount: row.total_amount, supplierRefunded: row.supplier_refunded,
   }));
 }
 

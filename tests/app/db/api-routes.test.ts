@@ -181,6 +181,50 @@ describe.skipIf(!hasTestDatabase)('route files through the process composition r
     expect([reversed.status, (await reversed.json()).refund.effectiveStatus]).toEqual([200, 'REVERSED']);
   });
 
+  it('the three supplier-refund route files are wired to their handlers, guards and route parameters', async () => {
+    const authRoute = await import('@/app/api/auth/[...all]/route');
+    const onboardingRoute = await import('@/app/api/v1/onboarding/route');
+    const suppliersRoute = await import('@/app/api/v1/suppliers/route');
+    const ordersRoute = await import('@/app/api/v1/orders/route');
+    const purchasesRoute = await import('@/app/api/v1/purchases/route');
+    const confirmRoute = await import('@/app/api/v1/purchases/[purchaseId]/confirm/route');
+    const createRoute = await import('@/app/api/v1/supplier-refunds/route');
+    const itemRoute = await import('@/app/api/v1/supplier-refunds/[supplierRefundId]/route');
+    const reverseRoute = await import('@/app/api/v1/supplier-refunds/[supplierRefundId]/reverse/route');
+    const withId = (id: string) => ({ params: Promise.resolve({ supplierRefundId: id }) });
+    const withPurchase = (id: string) => ({ params: Promise.resolve({ purchaseId: id }) });
+    const missing = '00000000-0000-4000-8000-0000000000ad';
+
+    expect((await createRoute.POST(request('/api/v1/supplier-refunds', { method: 'POST', body: {} }))).status).toBe(401);
+    expect((await itemRoute.GET(request(`/api/v1/supplier-refunds/${missing}`), withId(missing))).status).toBe(401);
+    expect((await reverseRoute.POST(request(`/api/v1/supplier-refunds/${missing}/reverse`, { method: 'POST', body: { reason: 'x' } }), withId(missing))).status).toBe(401);
+
+    const credentials = newCredentials('e2e-supplier-refunds');
+    expect((await authRoute.POST(request('/api/auth/sign-up/email', { method: 'POST', body: credentials }))).status).toBe(200);
+    const signIn = await authRoute.POST(request('/api/auth/sign-in/email', { method: 'POST', body: { email: credentials.email, password: credentials.password } }));
+    const cookie = sessionCookieFrom(signIn)!;
+    expect((await onboardingRoute.POST(request('/api/v1/onboarding', { method: 'POST', cookie, body: { shopName: 'Supplier Refund Route Shop' } }))).status).toBe(201);
+    const supplier = await suppliersRoute.POST(request('/api/v1/suppliers', { method: 'POST', cookie, body: { name: 'Route Supplier', marketplace: 'EBAY' } }));
+    expect(supplier.status).toBe(201);
+    const supplierId = (await supplier.json()).supplier.id as string;
+    const order = await ordersRoute.POST(request('/api/v1/orders', { method: 'POST', cookie, body: { etsyOrderId: 'ROUTE-SREFUND-1', orderDate: '2026-11-20', netPayableAmount: '100.00', items: [{ productName: 'Mug', quantity: 1 }] } }));
+    expect(order.status).toBe(201);
+    const orderItemId = (await order.json()).items[0].id as string;
+    const purchase = await purchasesRoute.POST(request('/api/v1/purchases', { method: 'POST', cookie, body: { supplierId, purchaseDate: '2026-11-22', lines: [{ orderItemId, quantity: 1, unitCost: '10.00' }] } }));
+    expect(purchase.status).toBe(201);
+    const purchaseId = (await purchase.json()).purchase.id as string;
+    expect((await confirmRoute.POST(request(`/api/v1/purchases/${purchaseId}/confirm`, { method: 'POST', cookie }), withPurchase(purchaseId))).status).toBe(200);
+
+    const created = await createRoute.POST(request('/api/v1/supplier-refunds', { method: 'POST', cookie, body: { purchaseId, refundAmount: '4.00', refundDate: '2026-11-23' } }));
+    expect(created.status).toBe(201);
+    expect(created.headers.get('cache-control')).toBe(NO_STORE);
+    const id = (await created.json()).supplierRefund.id as string;
+    expect((await itemRoute.GET(request(`/api/v1/supplier-refunds/${id}`, { cookie }), withId(id))).status).toBe(200);
+    expect((await itemRoute.GET(request('/api/v1/supplier-refunds/not-a-uuid', { cookie }), withId('not-a-uuid'))).status).toBe(404);
+    const reversed = await reverseRoute.POST(request(`/api/v1/supplier-refunds/${id}/reverse`, { method: 'POST', cookie, body: { reason: 'Wired route check' } }), withId(id));
+    expect([reversed.status, (await reversed.json()).supplierRefund.effectiveStatus]).toEqual([200, 'REVERSED']);
+  });
+
   it('the six expense route files are wired to their handlers, guards and route parameters', async () => {
     const authRoute = await import('@/app/api/auth/[...all]/route');
     const onboardingRoute = await import('@/app/api/v1/onboarding/route');

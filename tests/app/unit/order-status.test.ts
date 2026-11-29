@@ -50,7 +50,7 @@ describe('order profit (direct profit so far)', () => {
   it('is net payable minus confirmed costs, and labels what it leaves out', () => {
     expect(buildOrderProfit('100.0000', { confirmedCost: '25.2500', draftCost: '8.0000' }, undefined, undefined, 'SUPPLIER_ORDERED')).toEqual({
       netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '25.25',
-      directProfit: '74.75', draftSupplierCosts: '8.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+      directProfit: '74.75', draftSupplierCosts: '8.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
     });
   });
 
@@ -74,7 +74,7 @@ describe('order profit (direct profit so far)', () => {
     it('subtracts confirmed expenses after supplier costs and shows draft expenses apart', () => {
       expect(buildOrderProfit('100.0000', costs, { confirmedExpenses: '4.2500', draftExpenses: '7.0000' }, undefined, 'SUPPLIER_ORDERED')).toEqual({
         netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '25.25', draftSupplierCosts: '8.00',
-        confirmedDirectExpenses: '4.25', draftDirectExpenses: '7.00', directProfit: '70.50', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        confirmedDirectExpenses: '4.25', draftDirectExpenses: '7.00', directProfit: '70.50', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 
@@ -105,7 +105,7 @@ describe('order profit (direct profit so far)', () => {
       expect(buildOrderProfit('100.0000', undefined, undefined, { unreversedRefunds: '30.0000', unreversedCount: 1 }, 'DELIVERED')).toEqual({
         netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '30.00', refundsExceedNetPayable: false,
         confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00',
-        directProfit: '70.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        directProfit: '70.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 
@@ -133,11 +133,37 @@ describe('order profit (direct profit so far)', () => {
     });
   });
 
+  describe('supplier refunds (ARCHITECTURE.md A41): added once, costs stay gross', () => {
+    const costs = { confirmedCost: '25.2500', draftCost: '8.0000' };
+
+    it('adds supplier refunds on an open order and keeps confirmed costs gross', () => {
+      expect(buildOrderProfit('100.0000', costs, undefined, undefined, 'SUPPLIER_ORDERED', { supplierRefunds: '10.0000' })).toMatchObject({
+        confirmedSupplierCosts: '25.25', supplierRefunds: '10.00', directProfit: '84.75', includesSupplierRefunds: true,
+      });
+    });
+
+    it('reduces the loss on a cancelled order and is never netted against a customer refund', () => {
+      const profit = buildOrderProfit(
+        '100.0000', costs, undefined, { unreversedRefunds: '30.0000', unreversedCount: 1 }, 'CANCELLED', { supplierRefunds: '10.0000' },
+      );
+      expect(profit).toMatchObject({ revenue: '0.00', customerRefunds: '30.00', confirmedSupplierCosts: '25.25', supplierRefunds: '10.00', directProfit: '-45.25' });
+      expect(profit.customerRefunds).not.toBe(profit.supplierRefunds);
+    });
+
+    it('a full supplier refund brings the cost back to zero', () => {
+      expect(buildOrderProfit('100.0000', costs, undefined, undefined, 'DELIVERED', { supplierRefunds: '25.2500' }).directProfit).toBe('100.00');
+    });
+
+    it('treats a missing supplier-refund summary as none', () => {
+      expect(buildOrderProfit('100.0000', costs, undefined, undefined, 'NEW')).toMatchObject({ supplierRefunds: '0.00', directProfit: '74.75' });
+    });
+  });
+
   describe('cancelled orders count no revenue (PRODUCT.md D9)', () => {
     it('shows the recorded net payable but counts zero of it', () => {
       expect(buildOrderProfit('100.0000', undefined, undefined, undefined, 'CANCELLED')).toEqual({
         netPayable: '100.00', revenue: '0.00', revenueExcluded: true, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00',
-        directProfit: '0.00', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        directProfit: '0.00', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 

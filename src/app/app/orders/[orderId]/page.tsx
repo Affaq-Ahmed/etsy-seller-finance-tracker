@@ -2,7 +2,7 @@ import { Suspense } from 'react';
 import Link from 'next/link';
 import type { Metadata } from 'next';
 import { instantToZonedDate } from '@/lib/dates';
-import { formatDeduction } from '@/lib/money';
+import { formatAddition, formatDeduction } from '@/lib/money';
 import { REFUND_TYPE_LABELS } from '@/lib/refunds';
 import { OrderStatusActions } from '@/components/orders/order-status-actions';
 import { Amount, EmptyState, Notice, PageHeader, PrimaryLink, SecondaryLink, StatusBadge, TABLE_CLASS, TD_CLASS, TH_CLASS } from '@/components/ui/primitives';
@@ -51,12 +51,13 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
           <dt>{profit.revenueExcluded ? `Etsy net payable (recorded ${profit.netPayable}, not counted: order cancelled)` : 'Etsy net payable'}</dt><dd className="text-right"><Amount value={profit.revenue} currency={order.currency} /></dd>
           <dt>Customer refunds</dt><dd className="text-right"><Amount value={formatDeduction(profit.customerRefunds)} /></dd>
           <dt>Confirmed supplier costs</dt><dd className="text-right"><Amount value={formatDeduction(profit.confirmedSupplierCosts)} /></dd>
+          <dt>Supplier refunds</dt><dd className="text-right"><Amount value={formatAddition(profit.supplierRefunds)} /></dd>
           <dt>Confirmed order expenses</dt><dd className="text-right"><Amount value={formatDeduction(profit.confirmedDirectExpenses)} /></dd>
           <dt className="border-t border-zinc-400 pt-1 font-semibold">Direct profit so far</dt>
           <dd className="border-t border-zinc-400 pt-1 text-right font-semibold"><Amount value={profit.directProfit} currency={order.currency} /></dd>
         </dl>
         <p className="mt-2 max-w-xl text-sm text-zinc-600 dark:text-zinc-400">
-          Supplier refunds, refund adjustments and non-refundable fees are not included yet. Draft and reversed purchases and expenses, and reversed refunds, never count. Shared business expenses are not part of an order&apos;s profit.{profit.revenueExcluded ? ' A cancelled order counts no Etsy revenue; confirmed supplier costs and order expenses still count.' : ''}
+          Refund adjustments and non-refundable fees are not included yet. Draft and reversed purchases and expenses, and reversed customer refunds and reversed supplier refunds, never count. Shared business expenses are not part of an order&apos;s profit.{profit.revenueExcluded ? ' A cancelled order counts no Etsy revenue; confirmed supplier costs and order expenses still count, and supplier refunds reduce them.' : ''}
           {profit.draftSupplierCosts !== '0.00' ? ` Draft purchases on this order total ${profit.draftSupplierCosts} ${order.currency} and are not counted.` : ''}
           {profit.draftDirectExpenses !== '0.00' ? ` Draft expenses on this order total ${profit.draftDirectExpenses} ${order.currency} and are not counted.` : ''}
         </p>

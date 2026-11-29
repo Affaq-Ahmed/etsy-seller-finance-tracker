@@ -7,9 +7,9 @@ import { testDatabaseUrl } from './database';
 
 export const PG_LOCK_NOT_AVAILABLE = '55P03';
 
-/** The tables every financial operation could write first. A superset of the Slice 1 list: `refunds` is added. */
+/** The tables every financial operation could write first. A superset: `supplier_refunds` and `supplier_purchases` are added. */
 export const WRITE_TABLES = [
-  'expenses', 'expense_categories', 'refunds', 'financial_accounts', 'journal_entries', 'journal_lines', 'audit_logs', 'orders', 'business_accounts',
+  'expenses', 'expense_categories', 'refunds', 'supplier_refunds', 'supplier_purchases', 'financial_accounts', 'journal_entries', 'journal_lines', 'audit_logs', 'orders', 'business_accounts',
 ] as const;
 
 /** A second connection that holds locks the way a concurrent request would. Close it with `end()`. */
@@ -57,10 +57,14 @@ export async function tenantLockIsFree(raw: postgres.Sql, tenantId: string): Pro
 }
 
 /** True when another transaction holds a row lock on the row (NOWAIT is refused). */
-export async function rowIsLocked(raw: postgres.Sql, table: 'expenses' | 'refunds' | 'orders', id: string): Promise<boolean> {
+export async function rowIsLocked(
+  raw: postgres.Sql, table: 'expenses' | 'refunds' | 'orders' | 'supplier_refunds' | 'supplier_purchases', id: string,
+): Promise<boolean> {
   try {
     if (table === 'expenses') await raw`SELECT id FROM expenses WHERE id = ${id} FOR UPDATE NOWAIT`;
     else if (table === 'refunds') await raw`SELECT id FROM refunds WHERE id = ${id} FOR UPDATE NOWAIT`;
+    else if (table === 'supplier_refunds') await raw`SELECT id FROM supplier_refunds WHERE id = ${id} FOR UPDATE NOWAIT`;
+    else if (table === 'supplier_purchases') await raw`SELECT id FROM supplier_purchases WHERE id = ${id} FOR UPDATE NOWAIT`;
     else await raw`SELECT id FROM orders WHERE id = ${id} FOR UPDATE NOWAIT`;
     return false;
   } catch (error) {

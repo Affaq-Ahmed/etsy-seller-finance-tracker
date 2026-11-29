@@ -4,11 +4,13 @@ import { instantToZonedDate, zonedDateToInstant } from '@/lib/dates';
 import {
   formatDbMoney, formatMoney, isWithinMoneyLimit, multiplyByQuantity, parseDbMoney, parseMoneyInput, sumMoney, toDbMoney, type Money,
 } from '@/lib/money';
+import { purchaseRefundState, supplierRefundEffectiveStatus } from '@/lib/supplier-refunds';
 import { findPiiProblem } from '@/lib/validation';
 import type { Database, DbExecutor } from '@/server/db/client';
 import type { TenantContext } from '@/server/auth/tenant-context';
 import { loadBusinessContext, resolveRecordCurrency } from '@/server/business/context';
 import { insertAuditLogs, type AuditEntry } from '@/server/dal/audit-logs';
+import { findFinalizedReversalOf } from '@/server/dal/journal';
 import { findOrderItemsWithOrders } from '@/server/dal/order-items';
 import { lockOrdersForUpdate, updateOrder } from '@/server/dal/orders';
 import { findSupplierById } from '@/server/dal/suppliers';
@@ -19,6 +21,7 @@ import {
 import {
   activePurchasedQuantities, deletePurchaseItems, insertPurchaseItems, listPurchaseLines, type PurchaseLineRow,
 } from '@/server/dal/supplier-purchase-items';
+import { listSupplierRefundsForPurchase, unreversedSupplierRefundTotal } from '@/server/dal/supplier-refunds';
 import { tenantScope, type PageRequest, type TenantScope } from '@/server/dal/tenant-scope';
 import { conflict, invalidState, notFound, unprocessable } from '@/server/domain/errors';
 import { getPostgresConstraintName, getPostgresErrorCode, PG_UNIQUE_VIOLATION } from '@/server/db/errors';
@@ -97,6 +100,8 @@ export interface PurchaseView {
   readonly notes: string | null;
   readonly createdAt: string;
   readonly updatedAt: string;
+  /** Posted, unreversed supplier refunds. Derived; the stored status is not changed by a refund. */
+  readonly supplierRefunded: string;
 }
 
 export interface PurchaseLineView {
@@ -120,20 +125,43 @@ export interface PurchaseWarning {
   readonly purchasedQuantity: number;
 }
 
+export interface PurchaseSupplierRefundView {
+  readonly supplierRefundId: string;
+  /** Calendar date in the business timezone. */
+  readonly refundDate: string;
+  readonly amount: string;
+  readonly externalReference: string | null;
+  readonly effectiveStatus: 'RECORDED' | 'REVERSED' | 'NOT_POSTED';
+}
+
 export interface PurchaseDetail {
   readonly purchase: PurchaseView;
   readonly lines: readonly PurchaseLineView[];
   readonly warnings: readonly PurchaseWarning[];
+  /** How much of the total is still refundable (total minus unreversed supplier refunds, never below zero). */
+  readonly refundableAmount: string;
+  readonly supplierRefunds: readonly PurchaseSupplierRefundView[];
   readonly canConfirm: boolean;
   /** Why a draft cannot be confirmed, when it cannot (PRODUCT.md D9). */
   readonly confirmBlockedReason: 'ORDER_CANCELLED' | null;
   readonly canEdit: boolean;
   readonly canCancel: boolean;
   readonly canReverse: boolean;
+  /** Set when a confirmed purchase cannot be reversed because unreversed supplier refunds exist. */
+  readonly reverseBlockedReason: 'HAS_SUPPLIER_REFUNDS' | null;
+  /** Confirmed, unreversed, exactly one order, and something left to refund. */
+  readonly canRecordSupplierRefund: boolean;
+  /** Set when the purchase does not cover exactly one order. */
+  readonly supplierRefundBlockedReason: 'MULTIPLE_ORDERS' | null;
 }
 
 function effectiveStatusOf(row: PurchaseListRow): PurchaseEffectiveStatus {
-  return row.reversed ? 'REVERSED' : row.status;
+  if (row.reversed) return 'REVERSED';
+  if (row.status === 'CONFIRMED' || row.status === 'PARTIALLY_REFUNDED' || row.status === 'REFUNDED') {
+    return purchaseRefundState(parseDbMoney(row.totalAmount), parseDbMoney(row.supplierRefunded));
+  }
+  if (row.status === 'DRAFT' || row.status === 'CANCELLED') return row.status;
+  return row.status as PurchaseEffectiveStatus;
 }
 
 export function toPurchaseView(row: PurchaseListRow, timeZone: string): PurchaseView {
@@ -153,6 +181,7 @@ export function toPurchaseView(row: PurchaseListRow, timeZone: string): Purchase
     notes: row.notes,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
+    supplierRefunded: formatDbMoney(row.supplierRefunded),
   };
 }
 
@@ -178,17 +207,33 @@ export async function buildPurchaseDetail(scope: TenantScope, purchaseId: string
       warnings.push({ code: 'QUANTITY_EXCEEDS_ORDERED', orderItemId: line.orderItemId, productName: line.productNameSnapshot, orderedQuantity: line.orderedQuantity, purchasedQuantity: purchased });
     }
   }
-  const confirmed = row.confirmedAt !== null && CONFIRMED_STATUSES.has(row.status);
+  const confirmed = row.confirmedAt !== null && CONFIRMED_STATUSES.has(row.status) && !row.reversed;
   const blockedByCancelledOrder = row.status === 'DRAFT' && lines.some((line) => line.orderStatus === 'CANCELLED');
+  const orderCount = new Set(lines.map((line) => line.orderId)).size;
+  const refunded = parseDbMoney(row.supplierRefunded);
+  const total = parseDbMoney(row.totalAmount);
+  const refundable = total > refunded ? total - refunded : BigInt(0);
+  const supplierRefunds = await listSupplierRefundsForPurchase(scope, purchaseId);
   return {
     purchase: toPurchaseView(row, timeZone),
     lines: lines.map(toLineView),
     warnings,
+    refundableAmount: formatMoney(refundable),
+    supplierRefunds: supplierRefunds.map((refund) => ({
+      supplierRefundId: refund.id,
+      refundDate: instantToZonedDate(refund.refundDate, timeZone),
+      amount: formatDbMoney(refund.refundAmount),
+      externalReference: refund.externalReference,
+      effectiveStatus: supplierRefundEffectiveStatus(refund.posted, refund.reversed),
+    })),
     canConfirm: row.status === 'DRAFT' && !blockedByCancelledOrder,
     confirmBlockedReason: blockedByCancelledOrder ? 'ORDER_CANCELLED' : null,
     canEdit: row.status === 'DRAFT',
     canCancel: row.status === 'DRAFT',
-    canReverse: confirmed && !row.reversed,
+    canReverse: confirmed && refunded <= BigInt(0),
+    reverseBlockedReason: confirmed && refunded > BigInt(0) ? 'HAS_SUPPLIER_REFUNDS' : null,
+    canRecordSupplierRefund: confirmed && orderCount === 1 && refundable > BigInt(0),
+    supplierRefundBlockedReason: orderCount > 1 ? 'MULTIPLE_ORDERS' : null,
   };
 }
 
@@ -470,25 +515,39 @@ export interface ReversePurchaseResult {
  * opposite entry. The original journal, the purchase row and its lines are never
  * edited. The purchase then shows as REVERSED and leaves actual profit. A
  * corrected purchase is entered as a new one (see `replacesPurchaseId`).
+ *
+ * A purchase with unreversed supplier refunds cannot be reversed (409): the cost would be removed twice. A repeat
+ * on an already reversed purchase returns `alreadyReversed` before that guard, so a reversed purchase is not
+ * refused because of refunds that can no longer exist for application data.
+ *
+ * Lock order is unchanged: purchase row, then the reversal (the first write). Refunds are only read.
  */
 export function reversePurchase(db: Database, tenant: TenantContext, purchaseId: string, input: ReversePurchaseInput): Promise<ReversePurchaseResult> {
-  return runInTransaction(db, async (tx) => {
-    const scope = tenantScope(tx, tenant);
-    const business = await loadBusinessContext(tx, tenant);
-    const purchase = await findPurchaseForUpdate(scope, purchaseId);
-    if (!purchase) throw notFound('Purchase');
-    if (purchase.confirmedAt === null) throw invalidState('PURCHASE_NOT_CONFIRMED', 'Only a confirmed purchase can be reversed.');
-    const original = await findSupplierPurchasePosting(scope, purchase.id);
-    if (!original) throw invalidState('PURCHASE_HAS_NO_POSTING', 'This purchase has no posting to reverse.');
+  return runInTransaction(db, (tx) => reversePurchaseInTransaction(tx, tenant, purchaseId, input));
+}
 
-    const { reversalId, alreadyReversed } = await reverseSupplierPurchasePosting(scope, purchase.id, original, new Date());
-    if (!alreadyReversed) {
-      await insertAuditLogs(scope, [{
-        entityType: 'supplier_purchase', entityId: purchase.id, action: 'REVERSE', beforeData: { journalEntryId: original.id },
-        afterData: { reversalEntryId: reversalId, reason: input.reason },
-      }]);
-    }
-    return { detail: await buildPurchaseDetail(scope, purchase.id, business.timeZone), alreadyReversed };
-  });
+export async function reversePurchaseInTransaction(tx: DbExecutor, tenant: TenantContext, purchaseId: string, input: ReversePurchaseInput): Promise<ReversePurchaseResult> {
+  const scope = tenantScope(tx, tenant);
+  const business = await loadBusinessContext(tx, tenant);
+  const purchase = await findPurchaseForUpdate(scope, purchaseId);
+  if (!purchase) throw notFound('Purchase');
+  if (purchase.confirmedAt === null) throw invalidState('PURCHASE_NOT_CONFIRMED', 'Only a confirmed purchase can be reversed.');
+  const original = await findSupplierPurchasePosting(scope, purchase.id);
+  if (!original) throw invalidState('PURCHASE_HAS_NO_POSTING', 'This purchase has no posting to reverse.');
+  const existing = await findFinalizedReversalOf(scope, original.id);
+  if (existing) return { detail: await buildPurchaseDetail(scope, purchase.id, business.timeZone), alreadyReversed: true };
+  const refunded = parseDbMoney(await unreversedSupplierRefundTotal(scope, purchase.id));
+  if (refunded > BigInt(0)) {
+    throw conflict('PURCHASE_HAS_SUPPLIER_REFUNDS', 'This purchase has supplier refunds that are not reversed. Reverse those refunds before reversing the purchase.');
+  }
+
+  const { reversalId, alreadyReversed } = await reverseSupplierPurchasePosting(scope, purchase.id, original, new Date());
+  if (!alreadyReversed) {
+    await insertAuditLogs(scope, [{
+      entityType: 'supplier_purchase', entityId: purchase.id, action: 'REVERSE', beforeData: { journalEntryId: original.id },
+      afterData: { reversalEntryId: reversalId, reason: input.reason },
+    }]);
+  }
+  return { detail: await buildPurchaseDetail(scope, purchase.id, business.timeZone), alreadyReversed };
 }
 

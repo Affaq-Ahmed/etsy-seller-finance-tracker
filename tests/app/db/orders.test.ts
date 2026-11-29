@@ -53,7 +53,7 @@ describe.skipIf(!hasTestDatabase)('orders', () => {
         .toEqual([['Handmade Mug', 2, 'MUG-1', false], ['Plate', 1, null, false]]);
       expect(body.profit).toEqual({
         netPayable: '87.50', revenue: '87.50', revenueExcluded: false, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00',
-        directProfit: '87.50', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        directProfit: '87.50', draftSupplierCosts: '0.00', confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
       expect(body.allowedNextStatuses).toEqual(['SUPPLIER_ORDERED', 'CANCELLED']);
       // Tenant and owner identity are never part of the response.

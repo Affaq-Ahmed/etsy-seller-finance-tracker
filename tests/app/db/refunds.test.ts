@@ -573,7 +573,7 @@ describe.skipIf(!hasTestDatabase)('customer refunds', () => {
       expect((await orderDetail(order)).profit).toEqual({
         netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '30.00', refundsExceedNetPayable: false,
         confirmedSupplierCosts: '25.25', draftSupplierCosts: '0.00', confirmedDirectExpenses: '6.00', draftDirectExpenses: '0.00', directProfit: '38.75',
-        includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 

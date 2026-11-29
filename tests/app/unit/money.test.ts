@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  formatDbMoney, formatDeduction, formatMoney, isWithinMoneyLimit, MAX_MONEY, multiplyByQuantity, parseDbMoney, parseMoneyInput, sumMoney, toDbMoney,
+  formatAddition, formatDbMoney, formatDeduction, formatMoney, isWithinMoneyLimit, MAX_MONEY, multiplyByQuantity, parseDbMoney, parseMoneyInput, sumMoney, toDbMoney,
 } from '@/lib/money';
 
 const money = (text: string) => {
@@ -83,6 +83,17 @@ describe('limits', () => {
 
   it('keeps the largest legal total inside NUMERIC(19,4)', () => {
     expect(toDbMoney(MAX_MONEY).replace('.', '').length).toBeLessThanOrEqual(19);
+  });
+});
+
+describe('formatAddition', () => {
+  it('prefixes a positive amount and leaves zero unsigned', () => {
+    expect(formatAddition('25.25')).toBe('+25.25');
+    expect(formatAddition('0.0050')).toBe('+0.0050');
+    expect(formatAddition(formatDbMoney('4.2500'))).toBe('+4.25');
+    expect(formatAddition('0.00')).toBe('0.00');
+    expect(formatAddition(formatMoney(money('0')))).toBe('0.00');
+    expect(formatAddition(formatDbMoney('0.0000'))).toBe('0.00');
   });
 });
 

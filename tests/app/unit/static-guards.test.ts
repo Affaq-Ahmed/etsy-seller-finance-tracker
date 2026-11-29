@@ -155,6 +155,8 @@ describe('T16 tenant table coverage meta-test', () => {
     expenses: 'src/server/dal/expenses.ts',
     // Phase 2b, Slice 2 (cross-tenant tests in refunds-isolation).
     refunds: 'src/server/dal/refunds.ts',
+    // Phase 2b, Slice 3 (cross-tenant tests in supplier-refunds-isolation).
+    supplier_refunds: 'src/server/dal/supplier-refunds.ts',
   };
   const exportName = (tableName: string) => Object.entries(schema).find(([, value]) => is(value, Table) && getTableConfig(value as PgTable).name === tableName)?.[0];
 
@@ -177,7 +179,7 @@ describe('T16 tenant table coverage meta-test', () => {
 
   it('tables not yet exposed are imported by no application code', () => {
     const notExposed = new Set(tenantTables.filter((table) => !(table in EXPOSED)).map((table) => exportName(table)));
-    expect(notExposed.size).toBe(20);
+    expect(notExposed.size).toBe(19);
     for (const file of sourceFiles) {
       const name = rel(file);
       if (name.startsWith('src/db/')) continue;

@@ -11,12 +11,13 @@ import {
   getExpense, getExpenses, postConfirmExpense, postCreateExpense, postReverseExpense, postVoidExpense,
 } from '@/server/api/expenses';
 import { getOrder, getOrders, patchOrder, postOrder, postOrderStatus } from '@/server/api/orders';
-import { expenseParamsSchema, orderParamsSchema, purchaseParamsSchema, refundParamsSchema } from '@/server/api/params';
+import { expenseParamsSchema, orderParamsSchema, purchaseParamsSchema, refundParamsSchema, supplierRefundParamsSchema } from '@/server/api/params';
 import { getProducts, postProduct } from '@/server/api/products';
 import {
   getPurchase, getPurchases, patchPurchase, postCancelPurchase, postConfirmPurchase, postPurchase, postReversePurchase,
 } from '@/server/api/purchases';
 import { getRefund, postCreateRefund, postReverseRefund } from '@/server/api/refunds';
+import { getSupplierRefund, postCreateSupplierRefund, postReverseSupplierRefund } from '@/server/api/supplier-refunds';
 import { getSuppliers, postSupplier } from '@/server/api/suppliers';
 import { testDatabaseUrl } from './database';
 
@@ -146,6 +147,7 @@ export function apiRoutes(app: AppContainer) {
   const purchase = { getDeps, params: purchaseParamsSchema };
   const expense = { getDeps, params: expenseParamsSchema };
   const refund = { getDeps, params: refundParamsSchema };
+  const supplierRefund = { getDeps, params: supplierRefundParamsSchema };
   return {
     onboarding: sessionRoute(postOnboarding, { getDeps }),
     business: tenantRoute(getBusiness, { getDeps }),
@@ -179,6 +181,11 @@ export function apiRoutes(app: AppContainer) {
       create: tenantRoute(postCreateRefund, { getDeps }),
       get: tenantRoute(getRefund, refund),
       reverse: tenantRoute(postReverseRefund, refund),
+    },
+    supplierRefunds: {
+      create: tenantRoute(postCreateSupplierRefund, { getDeps }),
+      get: tenantRoute(getSupplierRefund, supplierRefund),
+      reverse: tenantRoute(postReverseSupplierRefund, supplierRefund),
     },
   };
 }

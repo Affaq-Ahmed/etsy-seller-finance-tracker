@@ -22,7 +22,7 @@ async function BusinessHeader() {
     <>
       <PageHeader
         title={business?.shopName ?? 'Your business'}
-        description="Record Etsy orders, the supplier purchases, expenses and customer refunds behind them. Payouts and reports arrive in later phases."
+        description="Record Etsy orders, the supplier purchases, expenses, customer refunds and supplier refunds behind them. Payouts and reports arrive in later phases."
         actions={<><PrimaryLink href="/app/orders/new">New order</PrimaryLink><SecondaryLink href="/app/purchases">Purchases</SecondaryLink><SecondaryLink href="/app/expenses">Expenses</SecondaryLink></>}
       />
     </>

@@ -164,6 +164,41 @@ export async function ensureEtsyRefundsAccount(scope: TenantScope, currency: str
  */
 export const REFUNDS_PAYABLE_ACCOUNT_NAME = 'Etsy Refunds Payable';
 
+/**
+ * Supplier Refunds Receivable (ARCHITECTURE.md A41): an ASSET account with the existing UNCLASSIFIED role. Recording a
+ * supplier refund debits it and credits SUPPLIER_COST, so the cost is reduced once and the amount the supplier owes
+ * stays open. Phase 3 settles it (PRODUCT.md D16, proposed) and must never credit SUPPLIER_COST again. No role is
+ * assigned and nothing is renamed. It is not part of the starter chart: every business gets it lazily.
+ *
+ * Found by exact name, type and currency in the purchase currency; created once and audited inside the first
+ * refund's transaction (idempotent and race-safe through the unique name/currency index). It fails closed on a
+ * same-named account of another type, an inactive account, or several active ones.
+ */
+export const SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME = 'Supplier Refunds Receivable';
+
+export async function ensureSupplierRefundsReceivableAccount(scope: TenantScope, currency: string): Promise<FinancialAccountRow> {
+  const find = () => listActiveAccountsByName(scope, SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME, 'ASSET', currency);
+  let accounts = await find();
+  if (accounts.length === 0) {
+    const created = await insertFinancialAccountIfAbsent(scope, {
+      name: SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME, accountType: 'ASSET', accountRole: 'UNCLASSIFIED', currency,
+    });
+    if (created) {
+      await insertAuditLogs(scope, [{
+        entityType: 'financial_account', entityId: created.id, action: 'CREATE', beforeData: null,
+        afterData: { name: created.name, accountType: created.accountType, accountRole: created.accountRole, currency: created.currency, reason: 'supplier_refunds_receivable_backfill' },
+      }]);
+    }
+    accounts = await find();
+  }
+  const [account] = accounts;
+  if (!account) {
+    throw unprocessable(UNAVAILABLE, `No active ${currency} ${SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME} asset account is available.`);
+  }
+  if (accounts.length > 1) throw unprocessable(UNAVAILABLE, `More than one active ${currency} ${SUPPLIER_REFUNDS_RECEIVABLE_ACCOUNT_NAME} account exists.`);
+  return account;
+}
+
 export async function ensureRefundsPayableAccount(scope: TenantScope, currency: string): Promise<FinancialAccountRow> {
   const find = () => listActiveAccountsByName(scope, REFUNDS_PAYABLE_ACCOUNT_NAME, 'LIABILITY', currency);
   let accounts = await find();

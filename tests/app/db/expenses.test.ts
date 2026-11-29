@@ -80,7 +80,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
 
       // A draft is shown on the order but never counted.
       expect((await orderDetail(order)).profit).toMatchObject({
-        confirmedDirectExpenses: '0.00', draftDirectExpenses: '4.25', directProfit: '100.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        confirmedDirectExpenses: '0.00', draftDirectExpenses: '4.25', directProfit: '100.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
     });
 
@@ -599,7 +599,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       const detail = await orderDetail(order);
       expect(detail.profit).toEqual({
         netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
-        confirmedDirectExpenses: '10.00', draftDirectExpenses: '40.00', directProfit: '90.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
+        confirmedDirectExpenses: '10.00', draftDirectExpenses: '40.00', directProfit: '90.00', includesExpenses: true, includesCustomerRefunds: true, supplierRefunds: '0.00', includesSupplierRefunds: true, includesRefundAdjustments: false,
       });
       expect(detail.expenses.map((expense) => [expense.amount, expense.effectiveStatus]).sort()).toEqual([
         ['10.00', 'CONFIRMED'], ['20.00', 'REVERSED'], ['30.00', 'VOIDED'], ['40.00', 'DRAFT'],

@@ -10,7 +10,7 @@ function purchaseRow(overrides: Partial<PurchaseListRow>): PurchaseListRow {
   return {
     id: ID, accountId: ID, supplierId: ID, supplierOrderReference: null, purchaseUrl: null, purchaseDate: null, totalAmount: '25.2500',
     currency: 'USD', status: 'DRAFT', confirmedAt: null, createdAt: new Date('2026-11-26T00:00:00Z'), updatedAt: new Date('2026-11-26T00:00:00Z'),
-    notes: null, supplierName: 'Supplier', reversed: false, ...overrides,
+    notes: null, supplierName: 'Supplier', reversed: false, supplierRefunded: '0.0000', ...overrides,
   };
 }
 
@@ -34,6 +34,15 @@ describe('purchase view', () => {
 
   it('has no confirmation date for a draft', () => {
     expect(toPurchaseView(purchaseRow({}), 'Asia/Karachi')).toMatchObject({ confirmedAt: null, confirmedDate: null, purchaseDate: null });
+  });
+
+  it('derives a refunded label from unreversed supplier refunds and ignores a stored refunded status', () => {
+    expect(toPurchaseView(purchaseRow({ status: 'CONFIRMED', totalAmount: '25.2500', supplierRefunded: '0.0000', confirmedAt: new Date() }), 'UTC').effectiveStatus).toBe('CONFIRMED');
+    expect(toPurchaseView(purchaseRow({ status: 'CONFIRMED', totalAmount: '25.2500', supplierRefunded: '10.0000', confirmedAt: new Date() }), 'UTC').effectiveStatus).toBe('PARTIALLY_REFUNDED');
+    expect(toPurchaseView(purchaseRow({ status: 'CONFIRMED', totalAmount: '25.2500', supplierRefunded: '25.2500', confirmedAt: new Date() }), 'UTC').effectiveStatus).toBe('REFUNDED');
+    // A stored REFUNDED with no refunds is shown as CONFIRMED. The application never writes that status.
+    expect(toPurchaseView(purchaseRow({ status: 'REFUNDED', totalAmount: '25.2500', supplierRefunded: '0', confirmedAt: new Date() }), 'UTC').effectiveStatus).toBe('CONFIRMED');
+    expect(toPurchaseView(purchaseRow({ status: 'REFUNDED', totalAmount: '25.2500', supplierRefunded: '25.2500', confirmedAt: new Date() }), 'UTC')).toMatchObject({ status: 'REFUNDED', effectiveStatus: 'REFUNDED' });
   });
 
   it('shows a reversed purchase as REVERSED while keeping its stored status', () => {

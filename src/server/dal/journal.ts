@@ -107,3 +107,38 @@ export function refundIsPostedSql(accountIdColumn: SQLWrapper, refundIdColumn: S
     WHERE posted.account_id = ${accountIdColumn} AND posted.source_type = 'refund'
       AND posted.source_id = ${refundIdColumn} AND posted.source_event = 'INITIAL' AND posted.status = 'FINALIZED')`;
 }
+
+/**
+ * Sibling of `refundIsReversedSql` for supplier refunds. A supplier-refund row has no status, so reversed state is
+ * derived from the ledger. Every report of supplier refunds must use this predicate together with `supplierRefundIsPostedSql`.
+ */
+export function supplierRefundIsReversedSql(accountIdColumn: SQLWrapper, refundIdColumn: SQLWrapper): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM journal_entries initial_entry
+    JOIN journal_entries reversal ON reversal.account_id = initial_entry.account_id
+      AND reversal.reversal_of_entry_id = initial_entry.id AND reversal.status = 'FINALIZED'
+    WHERE initial_entry.account_id = ${accountIdColumn} AND initial_entry.source_type = 'supplier_refund'
+      AND initial_entry.source_id = ${refundIdColumn} AND initial_entry.source_event = 'INITIAL')`;
+}
+
+/** The supplier refund has a FINALIZED INITIAL `supplier_refund` journal entry. A row without one is never counted. */
+export function supplierRefundIsPostedSql(accountIdColumn: SQLWrapper, refundIdColumn: SQLWrapper): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM journal_entries posted
+    WHERE posted.account_id = ${accountIdColumn} AND posted.source_type = 'supplier_refund'
+      AND posted.source_id = ${refundIdColumn} AND posted.source_event = 'INITIAL' AND posted.status = 'FINALIZED')`;
+}
+
+/**
+ * Posted, unreversed supplier refunds of one purchase, as exact NUMERIC text. Correlated so a purchase list can carry
+ * the figure without a join that would multiply rows. Reversed refunds and rows without a finalized posting contribute
+ * nothing. The purchase's stored status is never consulted.
+ */
+export function purchaseUnreversedSupplierRefundsSql(accountIdColumn: SQLWrapper, purchaseIdColumn: SQLWrapper): SQL<string> {
+  return sql<string>`coalesce((
+    SELECT sum(sr.refund_amount) FROM supplier_refunds sr
+    WHERE sr.account_id = ${accountIdColumn} AND sr.supplier_purchase_id = ${purchaseIdColumn}
+      AND ${supplierRefundIsPostedSql(sql.raw('sr.account_id'), sql.raw('sr.id'))}
+      AND NOT ${supplierRefundIsReversedSql(sql.raw('sr.account_id'), sql.raw('sr.id'))}
+  ), 0)::text`;
+}

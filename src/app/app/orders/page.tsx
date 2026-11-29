@@ -25,7 +25,7 @@ async function OrdersContent({ searchParams }: { searchParams: SearchParams }) {
     <>
       <PageHeader
         title="Orders"
-        description="Profit shown is Etsy net payable minus customer refunds, confirmed supplier costs and confirmed order expenses. Supplier refunds and refund adjustments are not included yet."
+        description="Profit shown is Etsy net payable minus customer refunds, confirmed supplier costs and confirmed order expenses, plus supplier refunds. Refund adjustments and non-refundable fees are not included yet."
         actions={<PrimaryLink href="/app/orders/new">New order</PrimaryLink>}
       />
       {page.items.length === 0 ? <EmptyState>No orders yet. Record your first Etsy order.</EmptyState> : (
