@@ -4,13 +4,15 @@ import { formatMoney, multiplyByQuantity, parseDbMoney, parseMoneyInput, sumMone
 import type { AppContainer } from '@/server/container';
 import { changeOrderStatus, getOrderDetail } from '@/server/orders/service';
 import { confirmExpense, createExpense, reverseExpense, voidExpense } from '@/server/expenses/service';
+import { POSSIBLE_DUPLICATE_REFUND_CODE, REFUND_EXCEEDS_NET_PAYABLE_CODE } from '@/lib/refunds';
+import { createRefund, reverseRefund } from '@/server/refunds/service';
 import { cancelDraftPurchase, confirmPurchase, createPurchase, reversePurchase } from '@/server/purchases/service';
 import { hasTestDatabase } from '../support/database';
 import { createTestApp, registerAndOnboard, type OnboardedUser } from '../support/app';
 import { makeOrder, makeSupplier, openRaw, PURCHASE_DATE } from '../support/phase2';
 
-// Model-based check: random sequences of purchase and expense operations (and a
-// possible cancellation of the order, PRODUCT.md D9 and ARCHITECTURE.md A38) are
+// Model-based check: random sequences of purchase, expense and customer refund operations (and a
+// possible cancellation of the order, PRODUCT.md D9, ARCHITECTURE.md A38 and A40) are
 // replayed against an independent bigint model. After EVERY step the order's profit
 // view must equal the model, and at the end the ledger itself (journal
 // balances) must agree with the same model, so the profit view and the books
@@ -18,6 +20,7 @@ import { makeOrder, makeSupplier, openRaw, PURCHASE_DATE } from '../support/phas
 
 type State = 'DRAFT' | 'CONFIRMED' | 'CANCELLED';
 interface ModelExpense { id: string; scope: 'DIRECT' | 'SHARED'; state: 'DRAFT' | 'CONFIRMED' | 'VOIDED'; reversed: boolean; amount: Money }
+interface ModelRefund { id: string; amount: Money; date: string; reversed: boolean }
 interface ModelPurchase { id: string; state: State; reversed: boolean; lines: Array<{ itemId: string; quantity: number; unit: Money }> }
 
 /** Small deterministic PRNG so a failing sequence can be replayed from its seed. */
@@ -31,12 +34,17 @@ function mulberry32(seed: number) {
   };
 }
 
-const STEPS = 100;
+/** 100 before customer refunds; raised to 160 so the three added operation kinds do not dilute the existing per-seed minimums (a lowered minimum would hide a regression). */
+const STEPS = 160;
 const CANCEL_FROM_STEP = 50;
+/** At this step an order that is still open is brought to CANCELLED (reversing its refunds first), so every seed reaches the post-cancel rejections. */
+const CHECKPOINT_STEP = 75;
+const REFUND_DATES = ['2026-11-22', '2026-11-24'] as const;
 /** Per seed: how often each kind of operation must really have happened (not merely been picked). */
 const MINIMUM_OPERATIONS: Readonly<Record<string, number>> = {
   create: 3, confirm: 2, cancel: 1, reverse: 1,
   'create-expense': 5, 'confirm-expense': 2, 'void-expense': 1, 'reverse-expense': 1,
+  'create-refund': 3, 'reverse-refund': 1, 'rejected-cancel': 1, 'rejected-refund': 1,
 };
 const MINIMUM_PURCHASE_OPERATIONS = 24;
 
@@ -67,24 +75,31 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
   const confirmedExpenses = (expenses: ModelExpense[], scope: ModelExpense['scope']) =>
     sumMoney(expenses.filter((e) => e.scope === scope && e.state === 'CONFIRMED' && !e.reversed).map((e) => e.amount));
 
-  // A cancelled order counts zero revenue; confirmed, unreversed costs and DIRECT expenses always count.
-  // SHARED expenses never enter an order's profit.
-  const expectedProfit = (net: Money, purchases: ModelPurchase[], expenses: ModelExpense[], orderCancelled: boolean) => {
+  const refundTotal = (refunds: ModelRefund[]) => sumMoney(refunds.filter((r) => !r.reversed).map((r) => r.amount));
+
+  // A cancelled order counts zero revenue; confirmed, unreversed costs and DIRECT expenses always count, and
+  // unreversed customer refunds are subtracted once (contra-revenue). SHARED expenses never enter an order's profit.
+  const expectedProfit = (net: Money, purchases: ModelPurchase[], expenses: ModelExpense[], refunds: ModelRefund[], orderCancelled: boolean) => {
     const confirmed = sumMoney(purchases.filter((p) => p.state === 'CONFIRMED' && !p.reversed).map(total));
     const drafts = sumMoney(purchases.filter((p) => p.state === 'DRAFT').map(total));
     const directConfirmed = confirmedExpenses(expenses, 'DIRECT');
     const directDrafts = sumMoney(expenses.filter((e) => e.scope === 'DIRECT' && e.state === 'DRAFT').map((e) => e.amount));
     const revenue = orderCancelled ? BigInt(0) : net;
+    const customerRefunds = refundTotal(refunds);
     return {
       netPayable: formatMoney(net), revenue: formatMoney(revenue), revenueExcluded: orderCancelled,
+      customerRefunds: formatMoney(customerRefunds), refundsExceedNetPayable: customerRefunds > net,
       confirmedSupplierCosts: formatMoney(confirmed), draftSupplierCosts: formatMoney(drafts),
       confirmedDirectExpenses: formatMoney(directConfirmed), draftDirectExpenses: formatMoney(directDrafts),
-      directProfitBeforeRefunds: formatMoney(revenue - confirmed - directConfirmed),
-      includesExpenses: true, includesRefunds: false,
+      directProfit: formatMoney(revenue - customerRefunds - confirmed - directConfirmed),
+      includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
     };
   };
 
-  const coverage = { cancelledSequences: 0, rejectedCreates: 0, rejectedConfirmations: 0, expensesAfterCancellation: 0, reversedExpenses: 0, sharedConfirmed: 0 };
+  const coverage = {
+    cancelledSequences: 0, rejectedCreates: 0, rejectedConfirmations: 0, expensesAfterCancellation: 0, reversedExpenses: 0, sharedConfirmed: 0,
+    acknowledgedExcess: 0, acknowledgedDuplicates: 0,
+  };
 
   it.each([[1], [7], [2026], [31337], [4242], [99]])('seed %i', async (seed) => {
     const random = mulberry32(seed);
@@ -97,6 +112,7 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
     });
     const purchases: ModelPurchase[] = [];
     const expenses: ModelExpense[] = [];
+    const refunds: ModelRefund[] = [];
     let orderCancelled = false;
     let applied = 0;
 
@@ -104,12 +120,78 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
     const done: Record<string, number> = {};
     const count = (kind: string) => { done[kind] = (done[kind] ?? 0) + 1; };
 
+    const verify = async (step: number, operation: string) => {
+      const { profit, order: current } = await getOrderDetail(app.db, user.tenant, order.order.id);
+      expect(current.status === 'CANCELLED', `seed ${seed}, step ${step}: order status`).toBe(orderCancelled);
+      expect(profit, `seed ${seed}, step ${step}, after ${operation}`).toEqual(expectedProfit(net, purchases, expenses, refunds, orderCancelled));
+    };
+
+    /** Records a refund the way the model predicts: an unacknowledged duplicate or excess is refused first (duplicate review first), then acknowledged. */
+    const recordRefund = async (step: number, amount: Money, date: string) => {
+      const unreversed = refunds.filter((r) => !r.reversed);
+      const duplicate = unreversed.some((r) => r.amount === amount && r.date === date);
+      const exceeds = refundTotal(refunds) + amount > net;
+      const request = { orderId: order.order.id, refundType: pick(['FULL', 'PARTIAL', 'OTHER'] as const), refundAmount: formatMoney(amount), refundDate: date };
+      if (duplicate || exceeds) {
+        await expect(createRefund(app.db, user.tenant, request), `seed ${seed}, step ${step}: unacknowledged refund`).rejects.toMatchObject({
+          code: duplicate ? POSSIBLE_DUPLICATE_REFUND_CODE : REFUND_EXCEEDS_NET_PAYABLE_CODE,
+          fields: [...(duplicate ? ['acknowledgePossibleDuplicate'] : []), ...(exceeds ? ['acknowledgeExceedsNetPayable'] : [])],
+        });
+        count('rejected-refund-acknowledgement');
+        if (duplicate) coverage.acknowledgedDuplicates++;
+        if (exceeds) coverage.acknowledgedExcess++;
+      }
+      const created = await createRefund(app.db, user.tenant, {
+        ...request, ...(duplicate ? { acknowledgePossibleDuplicate: true } : {}), ...(exceeds ? { acknowledgeExceedsNetPayable: true } : {}),
+      });
+      expect(created.exceedsNetPayable, `seed ${seed}, step ${step}: exceeds flag`).toBe(exceeds);
+      refunds.push({ id: created.detail.refund.id, amount, date, reversed: false });
+      count('create-refund');
+    };
+    const cancelOrderNow = async () => {
+      await changeOrderStatus(app.db, user.tenant, order.order.id, { status: 'CANCELLED' });
+      orderCancelled = true;
+      count('cancel-order');
+      coverage.cancelledSequences++;
+    };
+    const expectCancelRefused = async (step: number) => {
+      await expect(changeOrderStatus(app.db, user.tenant, order.order.id, { status: 'CANCELLED' }), `seed ${seed}, step ${step}: cancel with refunds`)
+        .rejects.toMatchObject({ code: 'ORDER_HAS_REFUNDS' });
+      count('rejected-cancel');
+    };
+    const reverseRefundNow = async (target: ModelRefund, step: number) => {
+      await reverseRefund(app.db, user.tenant, target.id, { reason: `model step ${step}` });
+      target.reversed = true;
+      count('reverse-refund');
+    };
+
     for (let step = 0; step < STEPS; step++) {
+      if (step === CANCEL_FROM_STEP) {
+        // Deterministic: the open order has an unreversed refund, so its cancellation is refused (mutual exclusion, A40).
+        if (refunds.every((r) => r.reversed)) await recordRefund(step, money(1 + Math.floor(random() * Math.floor(netCents / 10))), pick(REFUND_DATES));
+        await expectCancelRefused(step);
+        await verify(step, 'refused cancellation');
+        continue;
+      }
+      if (step === CHECKPOINT_STEP) {
+        // Deterministic: every refund is reversed, then the order is cancelled (it must succeed), then a refund on the
+        // cancelled order is refused, so every seed reaches the post-cancel rejections.
+        if (!orderCancelled) {
+          for (const refund of refunds.filter((r) => !r.reversed)) await reverseRefundNow(refund, step);
+          await cancelOrderNow();
+        }
+        await expect(createRefund(app.db, user.tenant, { orderId: order.order.id, refundType: 'FULL', refundAmount: '1.00', refundDate: REFUND_DATES[0] }), `seed ${seed}, step ${step}: refund on a cancelled order`)
+          .rejects.toMatchObject({ code: 'ORDER_CANCELLED' });
+        count('rejected-refund');
+        await verify(step, 'checkpoint');
+        continue;
+      }
       // The order is never cancelled in the first CANCEL_FROM_STEP steps, so every seed first exercises the open-order
       // rules (purchases and expenses) before the cancelled-order rules.
       const pool = [
         'create', 'create', 'confirm', 'confirm', 'cancel', 'reverse', 'cancel-order',
         'create-expense', 'create-expense', 'confirm-expense', 'confirm-expense', 'void-expense', 'reverse-expense',
+        'create-refund', 'create-refund', 'reverse-refund',
       ].filter((kind) => kind !== 'cancel-order' || step >= CANCEL_FROM_STEP);
       const operation = purchases.length === 0 ? 'create' : pick(pool);
       if (operation === 'create-expense') {
@@ -135,12 +217,26 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
         }
         if (operation === 'void-expense') { await voidExpense(app.db, user.tenant, target.id); target.state = 'VOIDED'; count('void-expense'); }
         if (operation === 'reverse-expense') { await reverseExpense(app.db, user.tenant, target.id, { reason: `model step ${step}` }); target.reversed = true; coverage.reversedExpenses++; count('reverse-expense'); }
+      } else if (operation === 'create-refund') {
+        if (orderCancelled) {
+          // Refund and cancellation are mutually exclusive: a cancelled order accepts no refund, and nothing is created.
+          await expect(createRefund(app.db, user.tenant, { orderId: order.order.id, refundType: 'PARTIAL', refundAmount: '1.00', refundDate: REFUND_DATES[1] }), `seed ${seed}, step ${step}`)
+            .rejects.toMatchObject({ code: 'ORDER_CANCELLED' });
+          count('rejected-refund');
+        } else {
+          // Up to 60% of the net payable; 1 in 8 repeats an existing refund's amount and date (a possible duplicate).
+          const repeatable = refunds.filter((r) => !r.reversed);
+          const repeat = repeatable.length > 0 && random() < 1 / 8 ? pick(repeatable) : undefined;
+          await recordRefund(step, repeat?.amount ?? money(1 + Math.floor(random() * Math.floor(netCents * 0.6))), repeat?.date ?? pick(REFUND_DATES));
+        }
+      } else if (operation === 'reverse-refund') {
+        const candidates = refunds.filter((r) => !r.reversed);
+        if (candidates.length === 0) continue;
+        await reverseRefundNow(pick(candidates), step);
       } else if (operation === 'cancel-order') {
         if (!orderCancelled) {
-          await changeOrderStatus(app.db, user.tenant, order.order.id, { status: 'CANCELLED' });
-          orderCancelled = true;
-          count('cancel-order');
-          coverage.cancelledSequences++;
+          if (refunds.some((r) => !r.reversed)) await expectCancelRefused(step);
+          else await cancelOrderNow();
         }
       } else if (operation === 'create') {
         const lines = Array.from({ length: 1 + Math.floor(random() * 3) }, () => ({
@@ -181,9 +277,7 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
         if (operation === 'reverse') { await reversePurchase(app.db, user.tenant, target.id, { reason: `model step ${step}` }); target.reversed = true; count('reverse'); }
       }
       applied++;
-      const { profit, order: current } = await getOrderDetail(app.db, user.tenant, order.order.id);
-      expect(current.status === 'CANCELLED', `seed ${seed}, step ${step}: order status`).toBe(orderCancelled);
-      expect(profit, `seed ${seed}, step ${step}, after ${operation}`).toEqual(expectedProfit(net, purchases, expenses, orderCancelled));
+      await verify(step, operation);
     }
 
     // The books agree with the model: for this order's purchases, the SUPPLIER_COST
@@ -228,6 +322,25 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
     expect(parseDbMoney(String(expenseBooks?.debits)), `seed ${seed} expense debits equal credits`).toBe(parseDbMoney(String(expenseBooks?.credits)));
     expect(applied).toBeGreaterThan(3);
 
+    // The refund side of the books: the REFUND account (Etsy Refunds) nets to the unreversed refunds of this sequence,
+    // Etsy Refunds Payable mirrors it, and PAYONEER and Etsy Receivable are never touched by a refund.
+    const refundIds = refunds.map((r) => r.id);
+    const [refundBooks] = await raw`
+      WITH originals AS (
+        SELECT id FROM journal_entries WHERE account_id = ${user.tenant.accountId} AND source_type = 'refund' AND source_id = ANY(${refundIds}::uuid[])),
+      entries AS (
+        SELECT e.id FROM journal_entries e WHERE e.account_id = ${user.tenant.accountId} AND e.status = 'FINALIZED'
+          AND (e.id IN (SELECT id FROM originals) OR e.reversal_of_entry_id IN (SELECT id FROM originals)))
+      SELECT coalesce(sum(l.debit_amount - l.credit_amount) FILTER (WHERE fa.account_role = 'REFUND'), 0)::text AS refund_balance,
+             coalesce(sum(l.credit_amount - l.debit_amount) FILTER (WHERE fa.name = 'Etsy Refunds Payable'), 0)::text AS payable_balance,
+             count(*) FILTER (WHERE fa.account_role NOT IN ('REFUND') AND fa.name <> 'Etsy Refunds Payable')::int AS other_lines,
+             coalesce(sum(l.debit_amount), 0)::text AS debits, coalesce(sum(l.credit_amount), 0)::text AS credits
+      FROM entries JOIN journal_lines l ON l.journal_entry_id = entries.id JOIN financial_accounts fa ON fa.id = l.financial_account_id`;
+    expect(parseDbMoney(String(refundBooks?.refund_balance)), `seed ${seed} refund balance`).toBe(refundTotal(refunds));
+    expect(parseDbMoney(String(refundBooks?.payable_balance)), `seed ${seed} refunds payable balance`).toBe(refundTotal(refunds));
+    expect(Number(refundBooks?.other_lines), `seed ${seed}: refunds touch only the two refund accounts`).toBe(0);
+    expect(parseDbMoney(String(refundBooks?.debits)), `seed ${seed} refund debits equal credits`).toBe(parseDbMoney(String(refundBooks?.credits)));
+
     // No seed may silently skip an operation kind: every kind happened at least the minimum number of times.
     for (const [kind, minimum] of Object.entries(MINIMUM_OPERATIONS)) {
       expect(done[kind] ?? 0, `seed ${seed}: ${kind} operations (done: ${JSON.stringify(done)})`).toBeGreaterThanOrEqual(minimum);
@@ -240,6 +353,11 @@ describe.skipIf(!hasTestDatabase)('profit and ledger agree under random operatio
   it('the random sequences exercised the cancelled-order rules (cancellation, rejected creates, rejected confirmations)', () => {
     expect(coverage.cancelledSequences).toBeGreaterThan(0);
     expect(coverage.rejectedCreates + coverage.rejectedConfirmations).toBeGreaterThan(0);
+  });
+
+  it('the random sequences exercised the refund rules: acknowledged excess and acknowledged duplicates happened', () => {
+    expect(coverage.acknowledgedExcess).toBeGreaterThan(0);
+    expect(coverage.acknowledgedDuplicates).toBeGreaterThan(0);
   });
 
   it('the random sequences exercised expenses: confirmed shared and reversed ones, and direct ones on a cancelled order', () => {

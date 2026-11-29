@@ -85,3 +85,25 @@ export function expenseIsReversedSql(accountIdColumn: SQLWrapper, expenseIdColum
     WHERE initial_entry.account_id = ${accountIdColumn} AND initial_entry.source_type = 'expense'
       AND initial_entry.source_id = ${expenseIdColumn} AND initial_entry.source_event = 'INITIAL')`;
 }
+
+/**
+ * Sibling of `expenseIsReversedSql` for customer refunds: the refund has a finalized reversal of its INITIAL posting.
+ * A refund row has no status, so its reversed state is derived from the ledger. Every report of refunds must use this
+ * predicate together with `refundIsPostedSql`.
+ */
+export function refundIsReversedSql(accountIdColumn: SQLWrapper, refundIdColumn: SQLWrapper): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM journal_entries initial_entry
+    JOIN journal_entries reversal ON reversal.account_id = initial_entry.account_id
+      AND reversal.reversal_of_entry_id = initial_entry.id AND reversal.status = 'FINALIZED'
+    WHERE initial_entry.account_id = ${accountIdColumn} AND initial_entry.source_type = 'refund'
+      AND initial_entry.source_id = ${refundIdColumn} AND initial_entry.source_event = 'INITIAL')`;
+}
+
+/** The refund has a FINALIZED INITIAL `refund` journal entry. A refund without one is never counted (raw-SQL rows only). */
+export function refundIsPostedSql(accountIdColumn: SQLWrapper, refundIdColumn: SQLWrapper): SQL<boolean> {
+  return sql<boolean>`EXISTS (
+    SELECT 1 FROM journal_entries posted
+    WHERE posted.account_id = ${accountIdColumn} AND posted.source_type = 'refund'
+      AND posted.source_id = ${refundIdColumn} AND posted.source_event = 'INITIAL' AND posted.status = 'FINALIZED')`;
+}

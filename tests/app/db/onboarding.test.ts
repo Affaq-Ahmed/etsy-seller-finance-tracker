@@ -85,11 +85,12 @@ describe.skipIf(!hasTestDatabase)('business onboarding', () => {
       const rows = await app.db.select().from(financialAccounts).where(eq(financialAccounts.accountId, resolution.tenant.accountId));
       expect(rows.map((row) => `${row.accountRole}:${row.accountType}:${row.currency}`).sort()).toEqual([
         'BANK:ASSET:PKR', 'DIRECT_EXPENSE:EXPENSE:USD', 'ETSY_PAYOUT_CLEARING:ASSET:USD', 'ETSY_RECEIVABLE:ASSET:USD',
-        'PAYONEER:ASSET:USD', 'REVENUE:INCOME:USD', 'SHARED_EXPENSE:EXPENSE:USD', 'SUPPLIER_COST:EXPENSE:USD',
+        'PAYONEER:ASSET:USD', 'REFUND:INCOME:USD', 'REVENUE:INCOME:USD', 'SHARED_EXPENSE:EXPENSE:USD', 'SUPPLIER_COST:EXPENSE:USD',
         'TRANSFER_CLEARING:ASSET:PKR', 'TRANSFER_CLEARING:ASSET:USD', 'UNCLASSIFIED:LIABILITY:USD',
       ]);
       expect(rows.every((row) => row.isActive)).toBe(true);
-      expect(rows.some((row) => row.accountRole === 'REFUND')).toBe(false);
+      // D5 = A (A34, A39): exactly one contra-revenue INCOME account named Etsy Refunds with the REFUND role.
+      expect(rows.filter((row) => row.accountRole === 'REFUND').map((row) => [row.name, row.accountType, row.currency])).toEqual([['Etsy Refunds', 'INCOME', 'USD']]);
     });
 
     it('audits every created entity with the owner as actor', async () => {

@@ -80,7 +80,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
 
       // A draft is shown on the order but never counted.
       expect((await orderDetail(order)).profit).toMatchObject({
-        confirmedDirectExpenses: '0.00', draftDirectExpenses: '4.25', directProfitBeforeRefunds: '100.00', includesExpenses: true, includesRefunds: false,
+        confirmedDirectExpenses: '0.00', draftDirectExpenses: '4.25', directProfit: '100.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
       });
     });
 
@@ -177,7 +177,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       expect(repeat.status).toBe(200);
       expect(await journalEntryCount(raw, tenantId())).toBe(journals);
       expect(await auditCount(raw, tenantId(), 'expense', 'VOID', draft.expense.id)).toBe(1);
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', directProfitBeforeRefunds: '50.00' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', directProfit: '50.00' });
       expect(await errorOf(await expenseRoute('confirm', draft.expense.id))).toEqual([409, 'EXPENSE_NOT_CONFIRMABLE', undefined]);
       expect(await errorOf(await expenseRoute('reverse', draft.expense.id, { body: { reason: 'x' } }))).toEqual([409, 'EXPENSE_NOT_CONFIRMED', undefined]);
       expect((await rowOf(draft.expense.id))?.status).toBe('VOIDED');
@@ -217,7 +217,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       const [audit] = await raw`SELECT before_data, after_data FROM audit_logs WHERE account_id = ${tenantId()} AND entity_type = 'expense' AND action = 'CONFIRM' AND entity_id = ${draft.expense.id}`;
       expect(audit?.before_data).toEqual({ status: 'DRAFT' });
       expect(audit?.after_data).toMatchObject({ status: 'CONFIRMED', journalEntryId: entry?.id, amount: '4.2500', currency: 'USD' });
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfitBeforeRefunds: '95.75' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfit: '95.75' });
     });
 
     it('posts a SHARED expense to the shared expense account, never into any order profit, and never to PAYONEER, Supplier Payable or supplier costs', async () => {
@@ -235,7 +235,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       expect(await netBalance(raw, tenantId(), 'account_role', 'PAYONEER')).toBe(payoneerBefore);
       expect(await netBalance(raw, tenantId(), 'name', 'Supplier Payable')).toBe(supplierPayableBefore);
       expect(await netBalance(raw, tenantId(), 'account_role', 'SUPPLIER_COST')).toBe(supplierCostBefore);
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', directProfitBeforeRefunds: '100.00' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', draftDirectExpenses: '0.00', directProfit: '100.00' });
       const detail = await getExpenseDetail(app.db, user.tenant, draft.expense.id);
       expect(detail.expense).toMatchObject({ effectiveStatus: 'CONFIRMED', orderId: null, etsyOrderId: null });
     });
@@ -251,8 +251,8 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       const accounts = await payable();
       expect(accounts).toHaveLength(1);
       expect(accounts[0]).toMatchObject({ account_type: 'LIABILITY', account_role: 'UNCLASSIFIED', currency: 'USD', is_active: true });
-      // 11 starter accounts audited at onboarding plus exactly one lazy creation.
-      expect(await auditCount(raw, fresh.tenant.accountId, 'financial_account', 'CREATE')).toBe(12);
+      // 12 starter accounts audited at onboarding plus exactly one lazy creation.
+      expect(await auditCount(raw, fresh.tenant.accountId, 'financial_account', 'CREATE')).toBe(13);
       const reasons = await raw`SELECT after_data FROM audit_logs WHERE account_id = ${fresh.tenant.accountId} AND entity_type = 'financial_account' AND after_data->>'reason' = 'expenses_payable_backfill'`;
       expect(reasons).toHaveLength(1);
       expect(await netBalance(raw, fresh.tenant.accountId, 'name', 'Expenses Payable')).toBe(parseDbMoney('-22.99'));
@@ -353,7 +353,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       expect(await journalOfExpense(raw, accountId, draft.expense.id)).toHaveLength(0);
       expect(await auditCount(raw, accountId, 'expense', 'CONFIRM', draft.expense.id)).toBe(0);
       expect(await raw`SELECT 1 FROM financial_accounts WHERE account_id = ${accountId} AND name = 'Expenses Payable'`).toHaveLength(0);
-      expect(await auditCount(raw, accountId, 'financial_account', 'CREATE')).toBe(11);
+      expect(await auditCount(raw, accountId, 'financial_account', 'CREATE')).toBe(12);
 
       await raw`DELETE FROM journal_entries WHERE id = ${blockerId}`;
       const retry = await expenseRoute('confirm', draft.expense.id, { who: fresh });
@@ -528,7 +528,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       const [audit] = await raw`SELECT before_data, after_data FROM audit_logs WHERE account_id = ${tenantId()} AND entity_type = 'expense' AND action = 'REVERSE' AND entity_id = ${draft.expense.id}`;
       expect(audit?.before_data).toEqual({ journalEntryId: original?.id });
       expect(audit?.after_data).toEqual({ reversalEntryId: reversal?.id, reason: 'Entered by mistake' });
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', directProfitBeforeRefunds: '100.00' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', directProfit: '100.00' });
       expect((await orderDetail(order)).expenses).toEqual([expect.objectContaining({ expenseId: draft.expense.id, effectiveStatus: 'REVERSED' })]);
     });
 
@@ -578,7 +578,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       await confirmExpense(app.db, user.tenant, draft.expense.id);
       await reverseExpense(app.db, user.tenant, draft.expense.id, { reason: 'Wrong amount' });
       await confirmedDirectExpense(app, user, order, { amount: '3.50' });
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '3.50', directProfitBeforeRefunds: '36.50' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '3.50', directProfit: '36.50' });
     });
   });
 
@@ -598,23 +598,23 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
 
       const detail = await orderDetail(order);
       expect(detail.profit).toEqual({
-        netPayable: '100.00', revenue: '100.00', revenueExcluded: false, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
-        confirmedDirectExpenses: '10.00', draftDirectExpenses: '40.00', directProfitBeforeRefunds: '90.00', includesExpenses: true, includesRefunds: false,
+        netPayable: '100.00', revenue: '100.00', revenueExcluded: false, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
+        confirmedDirectExpenses: '10.00', draftDirectExpenses: '40.00', directProfit: '90.00', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
       });
       expect(detail.expenses.map((expense) => [expense.amount, expense.effectiveStatus]).sort()).toEqual([
         ['10.00', 'CONFIRMED'], ['20.00', 'REVERSED'], ['30.00', 'VOIDED'], ['40.00', 'DRAFT'],
       ]);
       const listed = await (await routes.orders.list(apiRequest(app, '/api/v1/orders', { cookie: user.cookie, query: '?limit=100' }))).json();
-      expect(listed.items.find((item: { id: string }) => item.id === order.order.id).profit).toMatchObject({ confirmedDirectExpenses: '10.00', directProfitBeforeRefunds: '90.00' });
+      expect(listed.items.find((item: { id: string }) => item.id === order.order.id).profit).toMatchObject({ confirmedDirectExpenses: '10.00', directProfit: '90.00' });
     });
 
     it('is exact with fractional cents: 0.10 + 0.20 on a 0.30 order leaves exactly 0.00', async () => {
       const order = await makeOrder(app, user, { netPayableAmount: '0.30' });
       await confirmedDirectExpense(app, user, order, { amount: '0.10' });
       await confirmedDirectExpense(app, user, order, { amount: '0.20' });
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.30', directProfitBeforeRefunds: '0.00' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.30', directProfit: '0.00' });
       await confirmedDirectExpense(app, user, order, { amount: '0.01' });
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.31', directProfitBeforeRefunds: '-0.01' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.31', directProfit: '-0.01' });
     });
 
     it('does not fan out: an order with 2 items, 2 purchase lines and 2 expenses has exact totals', async () => {
@@ -628,7 +628,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       await makeDraftPurchase(app, user, supplierId, order);
       const { profit } = await orderDetail(order);
       expect(profit).toMatchObject({
-        confirmedSupplierCosts: '25.25', draftSupplierCosts: '25.25', confirmedDirectExpenses: '5.25', draftDirectExpenses: '2.00', directProfitBeforeRefunds: '69.50',
+        confirmedSupplierCosts: '25.25', draftSupplierCosts: '25.25', confirmedDirectExpenses: '5.25', draftDirectExpenses: '2.00', directProfit: '69.50',
       });
     });
 
@@ -636,7 +636,7 @@ describe.skipIf(!hasTestDatabase)('expenses', () => {
       const order = await makeOrder(app, user, { netPayableAmount: '100.00' });
       const draft = await makeDirectExpense(app, user, order, { amount: '9.00' });
       await raw`UPDATE expenses SET status = 'CONFIRMED' WHERE id = ${draft.expense.id}`;
-      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', directProfitBeforeRefunds: '100.00' });
+      expect((await orderDetail(order)).profit).toMatchObject({ confirmedDirectExpenses: '0.00', directProfit: '100.00' });
       await raw`DELETE FROM expenses WHERE id = ${draft.expense.id}`;
     });
 

@@ -135,3 +135,67 @@ export async function reverseExpensePosting(
   const reversalId = await reverseJournalEntry(scope, original.id, expenseReversalKey(expenseId), reversedAt);
   return { reversalId, alreadyReversed: false };
 }
+
+// -------------------------------------------------------------------- refunds
+
+export const REFUND_SOURCE = 'refund';
+
+export const refundInitialKey = (refundId: string) => `${REFUND_SOURCE}:${refundId}:${INITIAL_EVENT}`;
+export const refundReversalKey = (refundId: string) => `${REFUND_SOURCE}:${refundId}:REVERSAL`;
+
+export interface RefundPosting {
+  readonly refundId: string;
+  readonly currency: string;
+  /** Exact refund amount; must be positive. */
+  readonly amount: Money;
+  /** The refund date, so the ledger date matches the refund date. */
+  readonly transactionDate: Date;
+  /** The Etsy Refunds contra-revenue account (role REFUND). */
+  readonly refundAccountId: string;
+  /** The Etsy Refunds Payable liability account. */
+  readonly payableAccountId: string;
+}
+
+/**
+ * Posts a customer refund: DEBIT Etsy Refunds (REFUND, INCOME), CREDIT Etsy Refunds Payable, for the exact refund
+ * amount, in one finalized entry. Must run inside the refund's transaction, AFTER the refund row was inserted. The
+ * refund row is never updated afterwards (the posted-source guard would reject it). The database validates the
+ * posting rule and balance at COMMIT. It accepts any ASSET or LIABILITY credit, so only the application and its tests
+ * guarantee that PAYONEER and Etsy Receivable are never credited. The journal description is fixed text.
+ */
+export async function postRefund(scope: TenantScope, posting: RefundPosting): Promise<JournalEntryRow> {
+  if (posting.amount <= BigInt(0)) throw new Error('A refund posting needs a positive amount');
+  const amount = toDbMoney(posting.amount);
+  const entry = await insertDraftJournalEntry(scope, {
+    sourceType: REFUND_SOURCE,
+    sourceId: posting.refundId,
+    sourceEvent: INITIAL_EVENT,
+    currency: posting.currency,
+    transactionDate: posting.transactionDate,
+    description: 'Customer refund recorded',
+    idempotencyKey: refundInitialKey(posting.refundId),
+  });
+  await insertJournalLines(scope, [
+    { journalEntryId: entry.id, financialAccountId: posting.refundAccountId, debitAmount: amount, creditAmount: '0', currency: posting.currency },
+    { journalEntryId: entry.id, financialAccountId: posting.payableAccountId, debitAmount: '0', creditAmount: amount, currency: posting.currency },
+  ]);
+  await finalizeJournalEntry(scope, entry.id, new Date());
+  return entry;
+}
+
+export function findRefundPosting(scope: TenantScope, refundId: string): Promise<JournalEntryRow | null> {
+  return findJournalEntryBySource(scope, REFUND_SOURCE, refundId, INITIAL_EVENT);
+}
+
+/**
+ * Reverses a refund's INITIAL posting with the exact-opposite database function. The original stays finalized and
+ * untouched. Returns the existing reversal when one already exists (idempotent).
+ */
+export async function reverseRefundPosting(
+  scope: TenantScope, refundId: string, original: JournalEntryRow, reversedAt: Date,
+): Promise<{ reversalId: string; alreadyReversed: boolean }> {
+  const existing = await findFinalizedReversalOf(scope, original.id);
+  if (existing) return { reversalId: existing.id, alreadyReversed: true };
+  const reversalId = await reverseJournalEntry(scope, original.id, refundReversalKey(refundId), reversedAt);
+  return { reversalId, alreadyReversed: false };
+}

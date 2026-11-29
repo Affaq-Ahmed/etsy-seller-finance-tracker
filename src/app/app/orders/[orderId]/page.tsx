@@ -3,6 +3,7 @@ import Link from 'next/link';
 import type { Metadata } from 'next';
 import { instantToZonedDate } from '@/lib/dates';
 import { formatDeduction } from '@/lib/money';
+import { REFUND_TYPE_LABELS } from '@/lib/refunds';
 import { OrderStatusActions } from '@/components/orders/order-status-actions';
 import { Amount, EmptyState, Notice, PageHeader, PrimaryLink, SecondaryLink, StatusBadge, TABLE_CLASS, TD_CLASS, TH_CLASS } from '@/components/ui/primitives';
 import { requireTenant } from '@/server/auth/page-guards';
@@ -26,7 +27,7 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
   const orderId = assertUuidOrNotFound((await params).orderId);
   const { db } = getContainer();
   const [detail, business] = await Promise.all([orNotFound(getOrderDetail(db, tenant, orderId)), loadBusinessContext(db, tenant)]);
-  const { order, items, profit, purchases, expenses } = detail;
+  const { order, items, profit, purchases, expenses, refunds } = detail;
   const today = instantToZonedDate(new Date(), business.timeZone);
   const anyLocked = items.some((item) => item.locked);
   return (
@@ -38,22 +39,24 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
           <>
             {order.status !== 'CANCELLED' ? <PrimaryLink href={`/app/purchases/new?orderId=${order.id}`}>Record supplier purchase</PrimaryLink> : null}
             <SecondaryLink href={`/app/expenses/new?orderId=${order.id}`}>Record order expense</SecondaryLink>
+            {detail.canRecordRefund ? <SecondaryLink href={`/app/orders/${order.id}/refunds/new`}>Record refund</SecondaryLink> : null}
           </>
         )}
       />
       <div className="mb-6 flex flex-wrap items-center gap-3"><StatusBadge status={order.status} /></div>
 
       <section aria-labelledby="profit" className="mb-8">
-        <h2 id="profit" className="mb-2 text-lg font-semibold">Profit before refunds</h2>
+        <h2 id="profit" className="mb-2 text-lg font-semibold">Profit</h2>
         <dl className="grid max-w-xl grid-cols-[1fr_auto] gap-x-6 gap-y-1 text-sm">
           <dt>{profit.revenueExcluded ? `Etsy net payable (recorded ${profit.netPayable}, not counted: order cancelled)` : 'Etsy net payable'}</dt><dd className="text-right"><Amount value={profit.revenue} currency={order.currency} /></dd>
+          <dt>Customer refunds</dt><dd className="text-right"><Amount value={formatDeduction(profit.customerRefunds)} /></dd>
           <dt>Confirmed supplier costs</dt><dd className="text-right"><Amount value={formatDeduction(profit.confirmedSupplierCosts)} /></dd>
           <dt>Confirmed order expenses</dt><dd className="text-right"><Amount value={formatDeduction(profit.confirmedDirectExpenses)} /></dd>
           <dt className="border-t border-zinc-400 pt-1 font-semibold">Direct profit so far</dt>
-          <dd className="border-t border-zinc-400 pt-1 text-right font-semibold"><Amount value={profit.directProfitBeforeRefunds} currency={order.currency} /></dd>
+          <dd className="border-t border-zinc-400 pt-1 text-right font-semibold"><Amount value={profit.directProfit} currency={order.currency} /></dd>
         </dl>
         <p className="mt-2 max-w-xl text-sm text-zinc-600 dark:text-zinc-400">
-          Refunds are not included yet. Draft and reversed purchases and expenses never count. Shared business expenses are not part of an order&apos;s profit.{profit.revenueExcluded ? ' A cancelled order counts no Etsy revenue; confirmed supplier costs and order expenses still count.' : ''}
+          Supplier refunds, refund adjustments and non-refundable fees are not included yet. Draft and reversed purchases and expenses, and reversed refunds, never count. Shared business expenses are not part of an order&apos;s profit.{profit.revenueExcluded ? ' A cancelled order counts no Etsy revenue; confirmed supplier costs and order expenses still count.' : ''}
           {profit.draftSupplierCosts !== '0.00' ? ` Draft purchases on this order total ${profit.draftSupplierCosts} ${order.currency} and are not counted.` : ''}
           {profit.draftDirectExpenses !== '0.00' ? ` Draft expenses on this order total ${profit.draftDirectExpenses} ${order.currency} and are not counted.` : ''}
         </p>
@@ -121,8 +124,34 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
         )}
       </section>
 
+      <section aria-labelledby="refunds" className="mb-8">
+        <h2 id="refunds" className="mb-2 text-lg font-semibold">Customer refunds</h2>
+        {order.status === 'CANCELLED' ? <div className="mb-3"><Notice title="This order is cancelled">A cancelled order cannot be refunded: Etsy will not pay for it, so there is nothing to refund.</Notice></div> : null}
+        {profit.refundsExceedNetPayable ? <div className="mb-3"><Notice tone="warning" title="Refunds are above the net payable">The refunds recorded on this order total more than its Etsy net payable ({profit.netPayable} {order.currency}). Check that each amount is what Etsy actually deducted.</Notice></div> : null}
+        {refunds.length === 0 ? <EmptyState>No refunds recorded for this order.</EmptyState> : (
+          <table className={TABLE_CLASS}>
+            <caption className="sr-only">Customer refunds recorded for this order</caption>
+            <thead><tr>
+              <th scope="col" className={TH_CLASS}>Date</th><th scope="col" className={TH_CLASS}>Label</th>
+              <th scope="col" className={TH_CLASS}>Status</th><th scope="col" className={`${TH_CLASS} text-right`}>Amount</th>
+            </tr></thead>
+            <tbody>
+              {refunds.map((refund) => (
+                <tr key={refund.refundId}>
+                  <td className={TD_CLASS}><Link className="underline" href={`/app/refunds/${refund.refundId}`}>{refund.refundDate}</Link></td>
+                  <td className={TD_CLASS}>{REFUND_TYPE_LABELS[refund.refundType]}</td>
+                  <td className={TD_CLASS}><StatusBadge status={refund.effectiveStatus} /></td>
+                  <td className={`${TD_CLASS} text-right`}><Amount value={refund.amount} currency={order.currency} /></td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+      </section>
+
       <section aria-labelledby="status">
         <h2 id="status" className="mb-2 text-lg font-semibold">Order status</h2>
+        {detail.cancelBlockedReason ? <p className="mb-3 text-sm text-zinc-600 dark:text-zinc-400">{detail.cancelBlockedReason}</p> : null}
         <OrderStatusActions orderId={order.id} allowedNext={detail.allowedNextStatuses} defaultDate={today} />
       </section>
       {order.notes ? <div className="mt-8"><Notice title="Notes">{order.notes}</Notice></div> : null}

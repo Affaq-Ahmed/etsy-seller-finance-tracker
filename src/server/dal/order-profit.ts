@@ -1,6 +1,6 @@
 import 'server-only';
 import { sql } from 'drizzle-orm';
-import { expenseIsReversedSql, purchaseIsReversedSql } from './journal';
+import { expenseIsReversedSql, purchaseIsReversedSql, refundIsPostedSql, refundIsReversedSql } from './journal';
 import type { TenantScope } from './tenant-scope';
 
 /**
@@ -12,7 +12,7 @@ import type { TenantScope } from './tenant-scope';
  *
  * Cancelled purchases and reversed purchases contribute to neither.
  * Purchase statuses PARTIALLY_REFUNDED and REFUNDED are counted at full cost
- * here; supplier refunds (Phase 2b) must subtract refund amounts in this query.
+ * here; supplier refunds (a later Phase 2b slice) must subtract refund amounts in this query.
  */
 export interface OrderCostSummary {
   readonly confirmedCost: string;
@@ -77,4 +77,38 @@ export async function expenseSummaryByOrder(scope: TenantScope, orderIds: readon
     WHERE e.account_id = ${tenant}::uuid AND e.expense_type = 'DIRECT' AND e.order_id IN (${ids})
     GROUP BY e.order_id`);
   return new Map([...rows].map((row) => [row.order_id, { confirmedExpenses: row.confirmed_expenses, draftExpenses: row.draft_expenses }]));
+}
+
+/**
+ * Customer refunds per order, as exact NUMERIC text (no rounding anywhere).
+ *
+ *  - unreversedRefunds: refunds that have a FINALIZED INITIAL `refund` journal entry and no finalized reversal. This is
+ *    the only refund amount that affects actual profit. A refund row has no status, so the ledger is the only source of
+ *    truth: a refund without a posting (raw SQL only) and a reversed refund contribute nothing.
+ *  - unreversedCount: how many such refunds there are (a cancellation is refused while it is above zero).
+ *
+ * This is deliberately a SEPARATE query from `costSummaryByOrder` and `expenseSummaryByOrder`: joining refunds into
+ * either would multiply each refund by the order's purchase lines or expenses (fan-out). Each aggregate groups one table.
+ */
+export interface OrderRefundSummary {
+  readonly unreversedRefunds: string;
+  readonly unreversedCount: number;
+}
+
+export async function refundSummaryByOrder(scope: TenantScope, orderIds: readonly string[]): Promise<Map<string, OrderRefundSummary>> {
+  if (orderIds.length === 0) return new Map();
+  const tenant = scope.tenant.accountId;
+  const ids = sql.join(orderIds.map((id) => sql`${id}::uuid`), sql`, `);
+  const rows = await scope.executor.execute<{ order_id: string; unreversed_refunds: string; unreversed_count: number }>(sql`
+    SELECT r.order_id AS order_id,
+      coalesce(sum(r.refund_amount) FILTER (
+        WHERE ${refundIsPostedSql(sql.raw('r.account_id'), sql.raw('r.id'))}
+          AND NOT ${refundIsReversedSql(sql.raw('r.account_id'), sql.raw('r.id'))}), 0)::text AS unreversed_refunds,
+      (count(*) FILTER (
+        WHERE ${refundIsPostedSql(sql.raw('r.account_id'), sql.raw('r.id'))}
+          AND NOT ${refundIsReversedSql(sql.raw('r.account_id'), sql.raw('r.id'))}))::int AS unreversed_count
+    FROM refunds r
+    WHERE r.account_id = ${tenant}::uuid AND r.order_id IN (${ids})
+    GROUP BY r.order_id`);
+  return new Map([...rows].map((row) => [row.order_id, { unreversedRefunds: row.unreversed_refunds, unreversedCount: Number(row.unreversed_count) }]));
 }

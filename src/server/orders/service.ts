@@ -12,8 +12,10 @@ import {
 import {
   deleteOrderItems, findReferencedItemIds, insertOrderItems, listOrderItems, listOrderItemsForOrders, type OrderItemRow,
 } from '@/server/dal/order-items';
-import { expenseSummaryByOrder, costSummaryByOrder } from '@/server/dal/order-profit';
+import { expenseSummaryByOrder, costSummaryByOrder, refundSummaryByOrder } from '@/server/dal/order-profit';
 import { listExpensesForOrder } from '@/server/dal/expenses';
+import { earliestUnreversedRefundDate, listRefundsForOrder } from '@/server/dal/refunds';
+import { effectiveRefundStatusOf } from '@/server/refunds/service';
 import { effectiveStatusOf as effectiveExpenseStatus } from '@/server/expenses/service';
 import { findProductsByIds } from '@/server/dal/products';
 import { listPurchasesForOrder } from '@/server/dal/supplier-purchase-items';
@@ -25,12 +27,14 @@ import { toPage, type Page } from '@/server/http/pagination';
 import {
   calendarDateField, currencyField, etsyOrderIdField, MAX_ITEMS_PER_ORDER, moneyField, nameField, notesField, quantityField, skuField, uuidField,
 } from '@/server/validation/fields';
+import type { RefundEffectiveStatus, RefundType } from '@/lib/refunds';
 import { buildOrderProfit, type OrderProfitView } from './profit';
 import {
   allowedNextStatuses, canTransition, isOrderEditable, SETTABLE_ORDER_STATUSES, type OrderStatus,
 } from './status';
 
 const ETSY_ORDER_ID_CONSTRAINT = 'orders_tenant_etsy_id_uq';
+const CANCEL_BLOCKED_BY_REFUNDS = 'This order has refunds that are not reversed. Reverse them first to cancel the order.';
 
 // ---------------------------------------------------------------- input schemas
 
@@ -119,6 +123,16 @@ export interface OrderExpenseView {
   readonly effectiveStatus: 'DRAFT' | 'CONFIRMED' | 'REVERSED' | 'VOIDED';
 }
 
+/** A customer refund recorded against the order. Reversed refunds are listed with their status and never counted. */
+export interface OrderRefundView {
+  readonly refundId: string;
+  readonly refundType: RefundType;
+  /** Calendar date in the business timezone. */
+  readonly refundDate: string;
+  readonly amount: string;
+  readonly effectiveStatus: RefundEffectiveStatus;
+}
+
 export interface OrderListItem extends OrderView {
   readonly itemCount: number;
   readonly profit: OrderProfitView;
@@ -130,6 +144,11 @@ export interface OrderDetail {
   readonly profit: OrderProfitView;
   readonly purchases: readonly OrderPurchaseView[];
   readonly expenses: readonly OrderExpenseView[];
+  readonly refunds: readonly OrderRefundView[];
+  /** A refund can be recorded on any order that is not cancelled. */
+  readonly canRecordRefund: boolean;
+  /** Why CANCELLED is not offered: unreversed refunds exist (reverse them first). Null otherwise. */
+  readonly cancelBlockedReason: string | null;
   readonly allowedNextStatuses: readonly string[];
   readonly editable: boolean;
 }
@@ -155,19 +174,25 @@ function effectivePurchaseStatus(status: string, reversed: boolean): string {
 
 /** Shared by reads and by mutations that return the updated order from inside their transaction. */
 export async function buildOrderDetail(scope: TenantScope, order: OrderRow, timeZone: string): Promise<OrderDetail> {
-  const [items, referenced, costs, expenseTotals, purchases, expenses] = await Promise.all([
+  const [items, referenced, costs, expenseTotals, refundTotals, purchases, expenses, refunds] = await Promise.all([
     listOrderItems(scope, order.id),
     findReferencedItemIds(scope, order.id),
     costSummaryByOrder(scope, [order.id]),
     expenseSummaryByOrder(scope, [order.id]),
+    refundSummaryByOrder(scope, [order.id]),
     listPurchasesForOrder(scope, order.id),
     listExpensesForOrder(scope, order.id),
+    listRefundsForOrder(scope, order.id),
   ]);
   const lockedIds = new Set(referenced);
+  const refundSummary = refundTotals.get(order.id);
+  const hasUnreversedRefunds = (refundSummary?.unreversedCount ?? 0) > 0;
+  // Refunds and cancellation are mutually exclusive (A40): CANCELLED is not offered while an unreversed refund exists.
+  const nextStatuses = hasUnreversedRefunds ? allowedNextStatuses(order.status).filter((status) => status !== 'CANCELLED') : allowedNextStatuses(order.status);
   return {
     order: toOrderView(order, timeZone),
     items: items.map((item) => toOrderItemView(item, lockedIds.has(item.id))),
-    profit: buildOrderProfit(order.netPayableAmount, costs.get(order.id), expenseTotals.get(order.id), order.status),
+    profit: buildOrderProfit(order.netPayableAmount, costs.get(order.id), expenseTotals.get(order.id), refundSummary, order.status),
     purchases: purchases.map((purchase) => ({
       purchaseId: purchase.purchaseId,
       supplierName: purchase.supplierName,
@@ -183,7 +208,16 @@ export async function buildOrderDetail(scope: TenantScope, order: OrderRow, time
       amount: formatDbMoney(expense.amount),
       effectiveStatus: effectiveExpenseStatus(expense),
     })),
-    allowedNextStatuses: allowedNextStatuses(order.status),
+    refunds: refunds.map((refund) => ({
+      refundId: refund.id,
+      refundType: refund.refundType,
+      refundDate: instantToZonedDate(refund.refundDate, timeZone),
+      amount: formatDbMoney(refund.refundAmount),
+      effectiveStatus: effectiveRefundStatusOf(refund),
+    })),
+    canRecordRefund: order.status !== 'CANCELLED',
+    cancelBlockedReason: hasUnreversedRefunds && canTransition(order.status, 'CANCELLED') ? CANCEL_BLOCKED_BY_REFUNDS : null,
+    allowedNextStatuses: nextStatuses,
     editable: isOrderEditable(order.status),
   };
 }
@@ -262,13 +296,15 @@ export async function listOrders(db: Database, tenant: TenantContext, request: P
   const business = await loadBusinessContext(db, tenant);
   const [rows, total] = await Promise.all([listOrderRows(scope, request), countOrders(scope)]);
   const ids = rows.map((row) => row.id);
-  const [items, costs, expenseTotals] = await Promise.all([listOrderItemsForOrders(scope, ids), costSummaryByOrder(scope, ids), expenseSummaryByOrder(scope, ids)]);
+  const [items, costs, expenseTotals, refundTotals] = await Promise.all([
+    listOrderItemsForOrders(scope, ids), costSummaryByOrder(scope, ids), expenseSummaryByOrder(scope, ids), refundSummaryByOrder(scope, ids),
+  ]);
   const itemCounts = new Map<string, number>();
   for (const item of items) itemCounts.set(item.orderId, (itemCounts.get(item.orderId) ?? 0) + 1);
   return toPage(rows.map((row) => ({
     ...toOrderView(row, business.timeZone),
     itemCount: itemCounts.get(row.id) ?? 0,
-    profit: buildOrderProfit(row.netPayableAmount, costs.get(row.id), expenseTotals.get(row.id), row.status),
+    profit: buildOrderProfit(row.netPayableAmount, costs.get(row.id), expenseTotals.get(row.id), refundTotals.get(row.id), row.status),
   })), request, total);
 }
 
@@ -296,6 +332,11 @@ export async function updateOrderDetails(db: Database, tenant: TenantContext, or
         const instant = zonedDateToInstant(patch.orderDate, business.timeZone);
         if (order.deliveredAt && instant.getTime() > order.deliveredAt.getTime()) {
           throw unprocessable('ORDER_DATE_AFTER_DELIVERY', 'The order date cannot be after the delivery date.', ['orderDate']);
+        }
+        // A refund cannot predate its order (A40): read only, after the order lock and before any write.
+        const earliestRefund = await earliestUnreversedRefundDate(scope, order.id);
+        if (earliestRefund && instant.getTime() > earliestRefund.getTime()) {
+          throw unprocessable('ORDER_DATE_AFTER_REFUND', 'The order date cannot be after the date of a refund recorded on this order.', ['orderDate']);
         }
         values.orderDate = instant;
         changed.push('orderDate');
@@ -343,6 +384,13 @@ export function changeOrderStatus(db: Database, tenant: TenantContext, orderId: 
       deliveredAt = zonedDateToInstant(input.deliveredDate, business.timeZone);
     } else if (input.deliveredDate !== undefined) {
       throw unprocessable('DELIVERED_DATE_NOT_ALLOWED', 'A delivery date applies only to DELIVERED.', ['deliveredDate']);
+    }
+
+    // Refunds and cancellation are mutually exclusive (A40). Checked after the order lock and after the existing
+    // checks (so their error codes keep their precedence), and before the first write.
+    if (input.status === 'CANCELLED') {
+      const refunds = (await refundSummaryByOrder(scope, [order.id])).get(order.id);
+      if ((refunds?.unreversedCount ?? 0) > 0) throw invalidState('ORDER_HAS_REFUNDS', CANCEL_BLOCKED_BY_REFUNDS);
     }
 
     const updated = await updateOrder(scope, order.id, { status: input.status, ...(deliveredAt ? { deliveredAt } : {}) });

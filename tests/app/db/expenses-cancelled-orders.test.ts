@@ -10,6 +10,7 @@ import { confirmPurchase } from '@/server/purchases/service';
 import { hasTestDatabase, testDatabaseUrl } from '../support/database';
 import { apiRequest, apiRoutes, callRoute, createTestApp, registerAndOnboard, type OnboardedUser } from '../support/app';
 import { EXPENSE_DATE, journalOfExpense, makeDirectExpense } from '../support/expenses';
+import { tablesWrittenBy as tablesWrittenByOn, tenantLockIsFree as tenantLockIsFreeOn, waitForLockWait as waitForLockWaitOn } from '../support/locks';
 import { auditCount, journalEntryCount, makeDraftPurchase, makeOrder, makeSupplier, openRaw } from '../support/phase2';
 
 // ARCHITECTURE.md A38: a DIRECT expense on a CANCELLED order stays valid and
@@ -49,15 +50,15 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
       }));
       expect(response.status).toBe(201);
       const created = await response.json();
-      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, draftDirectExpenses: '4.25', confirmedDirectExpenses: '0.00', directProfitBeforeRefunds: '0.00' });
+      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, draftDirectExpenses: '4.25', confirmedDirectExpenses: '0.00', directProfit: '0.00' });
 
       const confirmed = await callRoute(routes.expenses.confirm, apiRequest(app, `/api/v1/expenses/${created.expense.id}/confirm`, { method: 'POST', cookie: user.cookie }), { expenseId: created.expense.id });
       expect(confirmed.status).toBe(200);
       expect((await confirmed.json()).alreadyConfirmed).toBe(false);
       expect(await journalOfExpense(raw, tenantId(), created.expense.id)).toHaveLength(1);
       expect((await detail(order)).profit).toEqual({
-        netPayable: '100.00', revenue: '0.00', revenueExcluded: true, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
-        confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfitBeforeRefunds: '-4.25', includesExpenses: true, includesRefunds: false,
+        netPayable: '100.00', revenue: '0.00', revenueExcluded: true, customerRefunds: '0.00', refundsExceedNetPayable: false, confirmedSupplierCosts: '0.00', draftSupplierCosts: '0.00',
+        confirmedDirectExpenses: '4.25', draftDirectExpenses: '0.00', directProfit: '-4.25', includesExpenses: true, includesCustomerRefunds: true, includesSupplierRefunds: false, includesRefundAdjustments: false,
       });
     });
 
@@ -67,19 +68,19 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
       await cancel(order);
       const result = await confirmExpense(app.db, user.tenant, draft.expense.id);
       expect(result.alreadyConfirmed).toBe(false);
-      expect((await detail(order)).profit).toMatchObject({ confirmedDirectExpenses: '6.00', directProfitBeforeRefunds: '-6.00' });
+      expect((await detail(order)).profit).toMatchObject({ confirmedDirectExpenses: '6.00', directProfit: '-6.00' });
     });
 
     it('cancelling after the expense was confirmed keeps the posting and the cost, and reverses nothing', async () => {
       const order = await makeOrder(app, user, { netPayableAmount: '100.00' });
       const draft = await makeDirectExpense(app, user, order, { amount: '4.25' });
       await confirmExpense(app.db, user.tenant, draft.expense.id);
-      expect((await detail(order)).profit.directProfitBeforeRefunds).toBe('95.75');
+      expect((await detail(order)).profit.directProfit).toBe('95.75');
       const journals = await journalEntryCount(raw, tenantId());
 
       await cancel(order);
 
-      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, confirmedDirectExpenses: '4.25', directProfitBeforeRefunds: '-4.25' });
+      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, confirmedDirectExpenses: '4.25', directProfit: '-4.25' });
       expect(await journalEntryCount(raw, tenantId())).toBe(journals);
       expect(await journalOfExpense(raw, tenantId(), draft.expense.id)).toHaveLength(1);
       expect(await auditCount(raw, tenantId(), 'expense', 'REVERSE', draft.expense.id)).toBe(0);
@@ -95,53 +96,17 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
       const expense = await makeDirectExpense(app, user, order, { amount: '4.25' });
       await confirmExpense(app.db, user.tenant, expense.expense.id);
       await cancel(order);
-      expect((await detail(order)).profit).toMatchObject({ confirmedSupplierCosts: '25.25', confirmedDirectExpenses: '4.25', directProfitBeforeRefunds: '-29.50' });
+      expect((await detail(order)).profit).toMatchObject({ confirmedSupplierCosts: '25.25', confirmedDirectExpenses: '4.25', directProfit: '-29.50' });
       await reverseExpense(app.db, user.tenant, expense.expense.id, { reason: 'Carrier refunded the postage' });
-      expect((await detail(order)).profit).toMatchObject({ confirmedSupplierCosts: '25.25', confirmedDirectExpenses: '0.00', directProfitBeforeRefunds: '-25.25' });
+      expect((await detail(order)).profit).toMatchObject({ confirmedSupplierCosts: '25.25', confirmedDirectExpenses: '0.00', directProfit: '-25.25' });
     });
   });
 
   describe('locking: the order is locked before the first write (ARCHITECTURE.md A35, A38)', () => {
-    /**
-     * Waits until some backend is blocked BY THE HOLDER (pg_blocking_pids contains the holder's backend pid), so the
-     * wait is proven to be on the lock the test holds and not on any other lock in the database. Returns the waiter's pid.
-     */
-    async function waitForLockWait(holder: postgres.Sql): Promise<number> {
-      const [holderRow] = await holder`SELECT pg_backend_pid() AS pid`;
-      const holderPid = Number(holderRow?.pid);
-      for (let attempt = 0; attempt < 100; attempt++) {
-        const [row] = await raw`SELECT pid FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND ${holderPid}::int = ANY(pg_blocking_pids(pid))`;
-        if (row) return Number(row.pid);
-        await new Promise((resolve) => setTimeout(resolve, 50));
-      }
-      throw new Error('the operation never waited on the lock held by the test');
-    }
-
-    /**
-     * The tables the backend has already WRITTEN in its open transaction. INSERT, UPDATE and DELETE take a RowExclusiveLock
-     * on the table, and a read or a row lock (SELECT ... FOR UPDATE) does not, so an empty result proves that the waiting
-     * backend has not reached its first write. Rows it has written are invisible to other connections, so counting rows
-     * from a second connection could never prove this.
-     */
-    async function tablesWrittenBy(pid: number): Promise<string[]> {
-      const rows = await raw`
-        SELECT DISTINCT c.relname AS name FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
-        WHERE l.pid = ${pid} AND l.granted AND l.mode = 'RowExclusiveLock'
-          AND c.relname IN ('expenses', 'expense_categories', 'financial_accounts', 'journal_entries', 'journal_lines', 'audit_logs', 'orders', 'business_accounts')
-        ORDER BY 1`;
-      return rows.map((row) => String(row.name));
-    }
-
-    /** True when nobody holds the tenant row lock, which every financial write takes. */
-    async function tenantLockIsFree(): Promise<boolean> {
-      try {
-        await raw`SELECT id FROM business_accounts WHERE id = ${tenantId()} FOR UPDATE NOWAIT`;
-        return true;
-      } catch (error) {
-        if (getPostgresErrorCode(error) === PG_LOCK_NOT_AVAILABLE) return false;
-        throw error;
-      }
-    }
+    // Shared with the refund lock tests (tests/app/support/locks.ts).
+    const waitForLockWait = (holder: postgres.Sql) => waitForLockWaitOn(raw, holder);
+    const tablesWrittenBy = (pid: number) => tablesWrittenByOn(raw, pid);
+    const tenantLockIsFree = () => tenantLockIsFreeOn(raw, tenantId());
 
     async function expenseRowIsLocked(expenseId: string): Promise<boolean> {
       try {
@@ -279,7 +244,7 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
         await firstWriter.end();
       }
       expect((await detail(order)).order.status).toBe('CANCELLED');
-      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', confirmedDirectExpenses: '4.25', directProfitBeforeRefunds: '-4.25' });
+      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', confirmedDirectExpenses: '4.25', directProfit: '-4.25' });
       expect(await journalOfExpense(raw, tenantId(), draft.expense.id)).toHaveLength(1);
     });
 
@@ -297,7 +262,7 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
       } finally {
         await holder.end();
       }
-      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, confirmedDirectExpenses: '4.25', directProfitBeforeRefunds: '-4.25' });
+      expect((await detail(order)).profit).toMatchObject({ revenue: '0.00', revenueExcluded: true, confirmedDirectExpenses: '4.25', directProfit: '-4.25' });
       expect(await journalOfExpense(raw, tenantId(), draft.expense.id)).toHaveLength(1);
     });
 
@@ -317,7 +282,7 @@ describe.skipIf(!hasTestDatabase)('expenses on cancelled orders', () => {
         expect(createResult.status, `round ${round}: create`).toBe('fulfilled');
         expect(cancelResult.status, `round ${round}: cancel`).toBe('fulfilled');
         expect(await journalOfExpense(raw, tenantId(), draft.expense.id), `round ${round}`).toHaveLength(1);
-        expect((await detail(order)).profit, `round ${round}`).toMatchObject({ revenue: '0.00', confirmedDirectExpenses: '4.25', draftDirectExpenses: '1.00', directProfitBeforeRefunds: '-4.25' });
+        expect((await detail(order)).profit, `round ${round}`).toMatchObject({ revenue: '0.00', confirmedDirectExpenses: '4.25', draftDirectExpenses: '1.00', directProfit: '-4.25' });
       }
       expect(await deadlocks() - before).toBe(0);
     });

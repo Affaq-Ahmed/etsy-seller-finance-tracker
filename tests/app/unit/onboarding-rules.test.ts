@@ -9,7 +9,7 @@ import {
   STARTER_CHART,
 } from '@/server/onboarding/service';
 import { SHOP_NAME_MAX_LENGTH } from '@/lib/policy';
-import { SUPPLIER_PAYABLE_ACCOUNT_NAME } from '@/server/ledger/accounts';
+import { ETSY_REFUNDS_ACCOUNT_NAME, REFUNDS_PAYABLE_ACCOUNT_NAME, SUPPLIER_PAYABLE_ACCOUNT_NAME } from '@/server/ledger/accounts';
 
 describe('onboarding input', () => {
   it('trims the shop name', () => {
@@ -47,6 +47,7 @@ describe('starter chart (ARCHITECTURE.md §7.2, owner decisions)', () => {
       'ETSY_PAYOUT_CLEARING:BASE',
       'ETSY_RECEIVABLE:BASE',
       'PAYONEER:BASE',
+      'REFUND:BASE',
       'REVENUE:BASE',
       'SHARED_EXPENSE:BASE',
       'SUPPLIER_COST:BASE',
@@ -56,8 +57,9 @@ describe('starter chart (ARCHITECTURE.md §7.2, owner decisions)', () => {
     ]);
   });
 
-  it('has no REFUND account and no PKR expense accounts', () => {
-    expect(STARTER_CHART.some((spec) => spec.accountRole === 'REFUND')).toBe(false);
+  it('has exactly one REFUND account, the contra-revenue INCOME Etsy Refunds (D5 = A), and no PKR expense accounts', () => {
+    expect(STARTER_CHART.filter((spec) => spec.accountRole === 'REFUND')).toEqual([{ name: 'Etsy Refunds', accountType: 'INCOME', accountRole: 'REFUND', currency: 'BASE' }]);
+    expect(ETSY_REFUNDS_ACCOUNT_NAME).toBe('Etsy Refunds');
     expect(STARTER_CHART.some((spec) => spec.accountType === 'EXPENSE' && spec.currency !== 'BASE')).toBe(false);
   });
 
@@ -67,11 +69,16 @@ describe('starter chart (ARCHITECTURE.md §7.2, owner decisions)', () => {
     expect(SUPPLIER_PAYABLE_ACCOUNT_NAME).toBe('Supplier Payable');
   });
 
+  it('does not seed Etsy Refunds Payable: it is created lazily inside the first refund (A39)', () => {
+    expect(REFUNDS_PAYABLE_ACCOUNT_NAME).toBe('Etsy Refunds Payable');
+    expect(STARTER_CHART.some((spec) => spec.name === REFUNDS_PAYABLE_ACCOUNT_NAME)).toBe(false);
+  });
+
   it('pairs every role with the account type the database check requires', () => {
     for (const spec of STARTER_CHART) {
       if (assetRoles.includes(spec.accountRole)) expect(spec.accountType).toBe('ASSET');
       else if (expenseRoles.includes(spec.accountRole)) expect(spec.accountType).toBe('EXPENSE');
-      else if (spec.accountRole === 'REVENUE') expect(spec.accountType).toBe('INCOME');
+      else if (spec.accountRole === 'REVENUE' || spec.accountRole === 'REFUND') expect(spec.accountType).toBe('INCOME');
       else expect(spec).toMatchObject({ accountRole: 'UNCLASSIFIED', accountType: 'LIABILITY' });
     }
   });
