@@ -269,4 +269,74 @@ describe.skipIf(!hasTestDatabase)('route files through the process composition r
     const voided = await voidRoute.POST(request(`/api/v1/expenses/${draft}/void`, { method: 'POST', cookie }), withId(draft));
     expect([voided.status, (await voided.json()).expense.effectiveStatus]).toEqual([200, 'VOIDED']);
   });
+
+  it('the payout settings route file is guarded and returns the version token', async () => {
+    const route = await import('@/app/api/v1/settings/payouts/route');
+    expect((await route.GET(request('/api/v1/settings/payouts'))).status).toBe(401);
+    expect((await route.PATCH(request('/api/v1/settings/payouts', { method: 'PATCH', body: {} }))).status).toBe(401);
+
+    const authRoute = await import('@/app/api/auth/[...all]/route');
+    const onboardingRoute = await import('@/app/api/v1/onboarding/route');
+    const credentials = newCredentials('e2e-settings');
+    expect((await authRoute.POST(request('/api/auth/sign-up/email', { method: 'POST', body: credentials }))).status).toBe(200);
+    const signIn = await authRoute.POST(request('/api/auth/sign-in/email', { method: 'POST', body: { email: credentials.email, password: credentials.password } }));
+    const cookie = sessionCookieFrom(signIn)!;
+    expect((await onboardingRoute.POST(request('/api/v1/onboarding', { method: 'POST', cookie, body: { shopName: 'Settings Route Shop' } }))).status).toBe(201);
+    const response = await route.GET(request('/api/v1/settings/payouts', { cookie }));
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe(NO_STORE);
+    expect(await response.json()).toMatchObject({ payoutEligibilityDelayDays: 14, payoutWeekday: 'MONDAY' });
+  });
+
+  it('the five payout route files are wired to their handlers, guards and route parameters', async () => {
+    const evaluateRoute = await import('@/app/api/v1/payouts/evaluate/route');
+    const batchesRoute = await import('@/app/api/v1/payouts/batches/route');
+    const batchRoute = await import('@/app/api/v1/payouts/batches/[batchId]/route');
+    const holdRoute = await import('@/app/api/v1/payouts/orders/[orderId]/hold/route');
+    const releaseRoute = await import('@/app/api/v1/payouts/orders/[orderId]/release/route');
+    const missing = '00000000-0000-4000-8000-0000000000ae';
+
+    expect((await evaluateRoute.POST(request('/api/v1/payouts/evaluate', { method: 'POST', body: {} }))).status).toBe(401);
+    expect((await batchesRoute.GET(request('/api/v1/payouts/batches'))).status).toBe(401);
+    expect((await batchRoute.GET(request(`/api/v1/payouts/batches/${missing}`), { params: Promise.resolve({ batchId: missing }) })).status).toBe(401);
+    expect((await holdRoute.POST(request(`/api/v1/payouts/orders/${missing}/hold`, { method: 'POST', body: {} }), { params: Promise.resolve({ orderId: missing }) })).status).toBe(401);
+    expect((await releaseRoute.POST(request(`/api/v1/payouts/orders/${missing}/release`, { method: 'POST', body: {} }), { params: Promise.resolve({ orderId: missing }) })).status).toBe(401);
+
+    const authRoute = await import('@/app/api/auth/[...all]/route');
+    const onboardingRoute = await import('@/app/api/v1/onboarding/route');
+    const ordersRoute = await import('@/app/api/v1/orders/route');
+    const statusRoute = await import('@/app/api/v1/orders/[orderId]/status/route');
+    const credentials = newCredentials('e2e-payouts');
+    expect((await authRoute.POST(request('/api/auth/sign-up/email', { method: 'POST', body: credentials }))).status).toBe(200);
+    const signIn = await authRoute.POST(request('/api/auth/sign-in/email', { method: 'POST', body: { email: credentials.email, password: credentials.password } }));
+    const cookie = sessionCookieFrom(signIn)!;
+    expect((await onboardingRoute.POST(request('/api/v1/onboarding', { method: 'POST', cookie, body: { shopName: 'Payout Route Shop' } }))).status).toBe(201);
+
+    const orderRes = await ordersRoute.POST(request('/api/v1/orders', {
+      method: 'POST',
+      cookie,
+      body: { etsyOrderId: 'ROUTE-PAYOUT-1', orderDate: '2026-11-01', netPayableAmount: '90.00', items: [{ productName: 'Mug', quantity: 1 }] },
+    }));
+    const orderId = (await orderRes.json()).order.id as string;
+    const withOrder = { params: Promise.resolve({ orderId }) };
+    for (const status of ['SUPPLIER_ORDERED', 'SHIPPED', 'IN_TRANSIT'] as const) {
+      expect((await statusRoute.POST(request(`/api/v1/orders/${orderId}/status`, { method: 'POST', cookie, body: { status } }), withOrder)).status).toBe(200);
+    }
+    expect((await statusRoute.POST(request(`/api/v1/orders/${orderId}/status`, {
+      method: 'POST', cookie, body: { status: 'DELIVERED', deliveredDate: '2026-11-05' },
+    }), withOrder)).status).toBe(200);
+
+    const evalRes = await evaluateRoute.POST(request('/api/v1/payouts/evaluate', { method: 'POST', cookie, body: {} }));
+    expect(evalRes.status).toBe(200);
+    expect(evalRes.headers.get('cache-control')).toBe(NO_STORE);
+
+    const listRes = await batchesRoute.GET(request('/api/v1/payouts/batches', { cookie }));
+    expect(listRes.status).toBe(200);
+    const listJson = await listRes.json();
+    const batchId = listJson.batches.items[0].id as string;
+
+    const detailRes = await batchRoute.GET(request(`/api/v1/payouts/batches/${batchId}`, { cookie }), { params: Promise.resolve({ batchId }) });
+    expect(detailRes.status).toBe(200);
+    expect((await batchRoute.GET(request('/api/v1/payouts/batches/not-a-uuid', { cookie }), { params: Promise.resolve({ batchId: 'not-a-uuid' }) })).status).toBe(404);
+  });
 });

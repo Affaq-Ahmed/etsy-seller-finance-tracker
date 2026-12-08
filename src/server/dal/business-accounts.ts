@@ -1,8 +1,9 @@
 import 'server-only';
-import { and, eq } from 'drizzle-orm';
+import { and, eq, sql } from 'drizzle-orm';
 import { businessAccounts } from '@/db/schema';
 import type { DbExecutor } from '@/server/db/client';
 import type { TenantContext } from '@/server/auth/tenant-context';
+import type { TenantScope } from './tenant-scope';
 
 // `business_accounts` is the tenant root: it has no `account_id`. It is keyed by
 // the session user (`owner_user_id`) for resolution, and by the session-derived
@@ -41,6 +42,19 @@ export async function insertBusinessIfAbsent(
     .onConflictDoNothing({ target: businessAccounts.ownerUserId })
     .returning();
   return row ?? null;
+}
+
+/**
+ * Explicit tenant write lock (Phase 3 rank R9). `business_accounts` is the tenant root, so the
+ * session tenant is its primary key, paired with the session owner. Callers take every lower-rank
+ * row lock first.
+ */
+export async function lockTenantForWrite(scope: TenantScope): Promise<boolean> {
+  const rows = await scope.executor.execute<{ id: string }>(sql`
+    SELECT id FROM business_accounts
+    WHERE id = ${scope.tenant.accountId}::uuid AND owner_user_id = ${scope.tenant.userId}
+    FOR UPDATE`);
+  return [...rows].length === 1;
 }
 
 export async function getTenantBusiness(db: DbExecutor, tenant: TenantContext): Promise<BusinessAccountRow | null> {

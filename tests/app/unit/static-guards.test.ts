@@ -157,6 +157,10 @@ describe('T16 tenant table coverage meta-test', () => {
     refunds: 'src/server/dal/refunds.ts',
     // Phase 2b, Slice 3 (cross-tenant tests in supplier-refunds-isolation).
     supplier_refunds: 'src/server/dal/supplier-refunds.ts',
+    // Phase 3, Slice S2 (cross-tenant tests in payouts-isolation).
+    payout_eligibility: 'src/server/dal/payout-eligibility.ts',
+    payout_batches: 'src/server/dal/payout-batches.ts',
+    payout_batch_items: 'src/server/dal/payout-batches.ts',
   };
   const exportName = (tableName: string) => Object.entries(schema).find(([, value]) => is(value, Table) && getTableConfig(value as PgTable).name === tableName)?.[0];
 
@@ -179,7 +183,7 @@ describe('T16 tenant table coverage meta-test', () => {
 
   it('tables not yet exposed are imported by no application code', () => {
     const notExposed = new Set(tenantTables.filter((table) => !(table in EXPOSED)).map((table) => exportName(table)));
-    expect(notExposed.size).toBe(19);
+    expect(notExposed.size).toBe(16);
     for (const file of sourceFiles) {
       const name = rel(file);
       if (name.startsWith('src/db/')) continue;
@@ -191,6 +195,86 @@ describe('T16 tenant table coverage meta-test', () => {
             continue;
           }
           expect(notExposed.has(imported), `${name} imports unexposed tenant table ${imported}`).toBe(false);
+        }
+      }
+    }
+  });
+});
+
+describe('D3 helper guards', () => {
+  /**
+   * Production files allowed to import a D3 helper.
+   * Empty until S10b, which replaces this whitelist with the withdrawal service.
+   */
+  const D3_PRODUCTION_ALLOWLIST: Readonly<Record<string, readonly string[]>> = {};
+  const D3_HELPERS = new Set(['roundHalfEven', 'divideToScale', 'multiplyToScale', 'formatScaled']);
+
+  function importedD3Helpers(source: string): string[] {
+    const found: string[] = [];
+    const take = (names: string[]) => {
+      if (names.includes('*')) found.push(...D3_HELPERS);
+      else found.push(...names.filter((name) => D3_HELPERS.has(name)));
+    };
+    const isMoneyModule = (spec: string) => spec === '@/lib/money' || /(?:^|\/)lib\/money(?:\.ts)?$/.test(spec);
+    for (const imp of imports(source)) {
+      if (isMoneyModule(imp.spec)) take(imp.names);
+    }
+    const reexport = /export\s+(?:type\s+)?(?:\*|\{([^}]*)\})\s+from\s+['"]([^'"]+)['"]/g;
+    for (const match of source.matchAll(reexport)) {
+      if (!isMoneyModule(match[2] ?? '')) continue;
+      if (match[1] === undefined) take(['*']);
+      else take(match[1].split(',').map((part) => part.trim().replace(/^type\s+/, '').split(/\s+as\s+/)[0] ?? '').filter(Boolean));
+    }
+    return found;
+  }
+
+  it('production code does not import the D3 helpers before S10b', () => {
+    for (const file of sourceFiles) {
+      const name = rel(file);
+      if (name === 'src/lib/money.ts') continue;
+      for (const helper of importedD3Helpers(read(file))) {
+        expect(D3_PRODUCTION_ALLOWLIST[name] ?? [], `${name} imports ${helper}`).toContain(helper);
+      }
+    }
+  });
+
+  it('money.ts does not coerce values with Number(), parseFloat() or parseInt()', () => {
+    const source = read(path.join(SRC, 'lib/money.ts'));
+    expect(source).not.toMatch(/\bNumber\s*\(/);
+    expect(source).not.toMatch(/\bparseFloat\s*\(/);
+    expect(source).not.toMatch(/\bparseInt\s*\(/);
+  });
+});
+
+describe('Phase 3 audit_logs immutability and P7 boundary guards', () => {
+  it('audit_logs rows are never updated anywhere in src', () => {
+    for (const file of sourceFiles) {
+      const source = read(file);
+      const name = rel(file);
+      expect(/\.\s*update\s*\(\s*auditLogs\b/.test(source), `${name} updates auditLogs`).toBe(false);
+      expect(/\bUPDATE\s+"?audit_logs"?\b/i.test(source), `${name} runs SQL UPDATE on audit_logs`).toBe(false);
+    }
+  });
+
+  it('audit_logs rows are never deleted anywhere in src', () => {
+    for (const file of sourceFiles) {
+      const source = read(file);
+      const name = rel(file);
+      expect(/\.\s*delete\s*\(\s*auditLogs\b/.test(source), `${name} deletes auditLogs`).toBe(false);
+      expect(/\bDELETE\s+FROM\s+"?audit_logs"?\b/i.test(source), `${name} runs SQL DELETE on audit_logs`).toBe(false);
+    }
+  });
+
+  it('order, purchase, expense, refund and settings services never import payout modules (P7)', () => {
+    const isolatedDirs = ['orders', 'purchases', 'expenses', 'refunds', 'supplier-refunds', 'settings'];
+    for (const dir of isolatedDirs) {
+      for (const file of files(path.join(SRC, 'server', dir), /\.ts$/)) {
+        const name = rel(file);
+        for (const imp of imports(read(file))) {
+          const touchesPayouts = /^@\/server\/(payouts\/|dal\/payout-)/.test(imp.spec)
+            || /(?:^|\/)server\/(?:payouts\/|dal\/payout-)/.test(imp.spec)
+            || /^\.\.\/(payouts\/|dal\/payout-)/.test(imp.spec);
+          expect(touchesPayouts, `${name} imports payout module ${imp.spec}`).toBe(false);
         }
       }
     }

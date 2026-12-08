@@ -10,6 +10,9 @@ import { insertFinancialAccounts, type FinancialAccountRole, type FinancialAccou
 import { insertAuditLogs, type AuditEntry } from '@/server/dal/audit-logs';
 import { tenantScope } from '@/server/dal/tenant-scope';
 import { toBusinessSummary, type BusinessSummary } from '@/server/business/summary';
+import {
+  DEFAULT_PAYOUT_ELIGIBILITY_DELAY_DAYS, DEFAULT_PAYOUT_WEEKDAY, PAYOUT_ELIGIBILITY_DELAY_DAYS_KEY, PAYOUT_WEEKDAY_KEY,
+} from '@/lib/payouts';
 import { SHOP_NAME_MAX_LENGTH } from '@/lib/policy';
 import { ETSY_REFUNDS_ACCOUNT_NAME, SUPPLIER_PAYABLE_ACCOUNT_NAME } from '@/server/ledger/accounts';
 
@@ -21,11 +24,11 @@ export const onboardingInputSchema = z.strictObject({
 });
 export type OnboardingInput = z.output<typeof onboardingInputSchema>;
 
-// Payout settings (PRODUCT.md §5 rule 15: configurable per business, never hard-coded in logic).
-export const PAYOUT_ELIGIBILITY_DELAY_DAYS_KEY = 'payout_eligibility_delay_days';
-export const PAYOUT_WEEKDAY_KEY = 'payout_weekday';
-export const DEFAULT_PAYOUT_ELIGIBILITY_DELAY_DAYS = 14;
-export const DEFAULT_PAYOUT_WEEKDAY = 'MONDAY';
+// Payout settings (PRODUCT.md §5 rule 15). The values live in `src/lib/payouts.ts` and are re-exported
+// so existing onboarding imports keep working.
+export {
+  DEFAULT_PAYOUT_ELIGIBILITY_DELAY_DAYS, DEFAULT_PAYOUT_WEEKDAY, PAYOUT_ELIGIBILITY_DELAY_DAYS_KEY, PAYOUT_WEEKDAY_KEY,
+};
 
 /** BASE = the business's base currency (USD by default). USD/PKR are fixed by the posting rules. */
 export type StarterCurrency = 'BASE' | 'USD' | 'PKR';

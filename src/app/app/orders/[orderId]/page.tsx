@@ -5,12 +5,14 @@ import { instantToZonedDate } from '@/lib/dates';
 import { formatAddition, formatDeduction } from '@/lib/money';
 import { REFUND_TYPE_LABELS } from '@/lib/refunds';
 import { OrderStatusActions } from '@/components/orders/order-status-actions';
+import { OrderPayoutActions } from '@/components/payouts/order-payout-actions';
 import { Amount, EmptyState, Notice, PageHeader, PrimaryLink, SecondaryLink, StatusBadge, TABLE_CLASS, TD_CLASS, TH_CLASS } from '@/components/ui/primitives';
 import { requireTenant } from '@/server/auth/page-guards';
 import { loadBusinessContext } from '@/server/business/context';
 import { getContainer } from '@/server/container';
 import { assertUuidOrNotFound, orNotFound } from '@/server/http/pages';
 import { getOrderDetail } from '@/server/orders/service';
+import { getOrderPayoutState } from '@/server/payouts/service';
 
 export const metadata: Metadata = { title: 'Order' };
 
@@ -26,7 +28,11 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
   const tenant = await requireTenant();
   const orderId = assertUuidOrNotFound((await params).orderId);
   const { db } = getContainer();
-  const [detail, business] = await Promise.all([orNotFound(getOrderDetail(db, tenant, orderId)), loadBusinessContext(db, tenant)]);
+  const [detail, business, payout] = await Promise.all([
+    orNotFound(getOrderDetail(db, tenant, orderId)),
+    loadBusinessContext(db, tenant),
+    orNotFound(getOrderPayoutState(db, tenant, orderId)),
+  ]);
   const { order, items, profit, purchases, expenses, refunds } = detail;
   const today = instantToZonedDate(new Date(), business.timeZone);
   const anyLocked = items.some((item) => item.locked);
@@ -148,6 +154,56 @@ async function OrderContent({ params }: { params: Promise<{ orderId: string }> }
             </tbody>
           </table>
         )}
+      </section>
+
+      <section aria-labelledby="payout" className="mb-8">
+        <h2 id="payout" className="mb-2 text-lg font-semibold">Expected payout</h2>
+        <div className="mb-2 flex flex-wrap items-center gap-3">
+          <StatusBadge status={payout.headlineStatus} />
+          {payout.isFrozen ? <StatusBadge status="FROZEN" /> : null}
+        </div>
+        {payout.headlineStatus === 'NOT_DELIVERED' ? (
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">This order joins payout eligibility only after order-level delivery is confirmed.</p>
+        ) : payout.headlineStatus === 'EXCLUDED_ZERO_NET' ? (
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">Zero-net orders do not join expected payout batches.</p>
+        ) : payout.headlineStatus === 'NOT_EVALUATED' ? (
+          <p className="text-sm text-zinc-600 dark:text-zinc-400">
+            Eligibility has not been evaluated for this delivered order yet. Run evaluation on the{' '}
+            <Link className="underline" href="/app/payouts">expected payouts</Link> page.
+          </p>
+        ) : (
+          <dl className="grid max-w-xl grid-cols-[1fr_auto] gap-x-6 gap-y-1 text-sm">
+            <dt>Eligibility date</dt>
+            <dd className="text-right">{payout.eligibilityDate ?? '—'}</dd>
+            <dt>Expected payout batch</dt>
+            <dd className="text-right">
+              {payout.batchId && payout.expectedPayoutDate ? (
+                <Link className="underline" href={`/app/payouts/${payout.batchId}`}>{payout.expectedPayoutDate}</Link>
+              ) : '—'}
+            </dd>
+            {payout.expectedAmount !== null ? (
+              <>
+                <dt>Expected payout amount</dt>
+                <dd className="text-right"><Amount value={payout.expectedAmount} currency={payout.currency} /></dd>
+              </>
+            ) : null}
+            {payout.outstandingAmount !== null ? (
+              <>
+                <dt>Outstanding</dt>
+                <dd className="text-right"><Amount value={payout.outstandingAmount} currency={payout.currency} /></dd>
+              </>
+            ) : null}
+          </dl>
+        )}
+        {payout.holdBlockedReason && payout.isFrozen ? (
+          <p className="mt-2 text-sm text-zinc-600 dark:text-zinc-400">{payout.holdBlockedReason}</p>
+        ) : null}
+        <OrderPayoutActions
+          orderId={order.id}
+          version={payout.version}
+          canHold={payout.canHold}
+          canRelease={payout.canRelease}
+        />
       </section>
 
       <section aria-labelledby="status">

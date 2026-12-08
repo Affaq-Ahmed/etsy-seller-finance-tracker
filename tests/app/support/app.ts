@@ -7,11 +7,17 @@ import { onboardBusiness } from '@/server/onboarding/service';
 import { sessionRoute, tenantRoute } from '@/server/http/routes';
 import { postOnboarding } from '@/server/api/onboarding';
 import { getBusiness } from '@/server/api/business';
+import { getPayoutSettingsRoute, patchPayoutSettings } from '@/server/api/settings';
 import {
   getExpense, getExpenses, postConfirmExpense, postCreateExpense, postReverseExpense, postVoidExpense,
 } from '@/server/api/expenses';
 import { getOrder, getOrders, patchOrder, postOrder, postOrderStatus } from '@/server/api/orders';
-import { expenseParamsSchema, orderParamsSchema, purchaseParamsSchema, refundParamsSchema, supplierRefundParamsSchema } from '@/server/api/params';
+import {
+  expenseParamsSchema, orderParamsSchema, payoutBatchParamsSchema, purchaseParamsSchema, refundParamsSchema, supplierRefundParamsSchema,
+} from '@/server/api/params';
+import {
+  getPayoutBatch, getPayoutBatches, postEvaluatePayouts, postHoldOrderPayout, postReleaseOrderPayout,
+} from '@/server/api/payouts';
 import { getProducts, postProduct } from '@/server/api/products';
 import {
   getPurchase, getPurchases, patchPurchase, postCancelPurchase, postConfirmPurchase, postPurchase, postReversePurchase,
@@ -148,6 +154,7 @@ export function apiRoutes(app: AppContainer) {
   const expense = { getDeps, params: expenseParamsSchema };
   const refund = { getDeps, params: refundParamsSchema };
   const supplierRefund = { getDeps, params: supplierRefundParamsSchema };
+  const payoutBatch = { getDeps, params: payoutBatchParamsSchema };
   return {
     onboarding: sessionRoute(postOnboarding, { getDeps }),
     business: tenantRoute(getBusiness, { getDeps }),
@@ -186,6 +193,17 @@ export function apiRoutes(app: AppContainer) {
       create: tenantRoute(postCreateSupplierRefund, { getDeps }),
       get: tenantRoute(getSupplierRefund, supplierRefund),
       reverse: tenantRoute(postReverseSupplierRefund, supplierRefund),
+    },
+    payoutSettings: {
+      get: tenantRoute(getPayoutSettingsRoute, { getDeps }),
+      patch: tenantRoute(patchPayoutSettings, { getDeps }),
+    },
+    payouts: {
+      evaluate: tenantRoute(postEvaluatePayouts, { getDeps }),
+      batches: tenantRoute(getPayoutBatches, { getDeps }),
+      batch: tenantRoute(getPayoutBatch, payoutBatch),
+      hold: tenantRoute(postHoldOrderPayout, order),
+      release: tenantRoute(postReleaseOrderPayout, order),
     },
   };
 }

@@ -1,9 +1,14 @@
-// Exact money arithmetic for application code (PRODUCT.md D3 is still open).
+// Exact money arithmetic.
 //
-// Interim rule: users enter amounts with at most 2 decimal places, and no
-// operation here ever rounds. Values are bigint integers scaled by 10^4 (the
-// scale of NUMERIC(19,4)), so addition and integer multiplication are exact.
-// JavaScript floating-point numbers are never used for money.
+// The scale-4 helpers never round. Users enter amounts with at most 2 decimal
+// places. Values are bigint integers scaled by 10^4 (the scale of
+// NUMERIC(19,4)), so addition and integer multiplication are exact. Purchase
+// and order arithmetic stays on this interim until Q7c.
+//
+// The D3 helpers round half-even for FX and reporting only. A tie keeps the
+// retained digit even. Scales are integers from 0 to 8: 2 for display and
+// PKR, 8 for rates. Nothing in production calls them until S10b. JavaScript
+// floating-point numbers are never used for money.
 
 export type Money = bigint;
 
@@ -90,4 +95,96 @@ export function sumMoney(values: readonly Money[]): Money {
 
 export function isWithinMoneyLimit(value: Money): boolean {
   return value >= ZERO && value <= MAX_MONEY;
+}
+
+/** Largest scale the D3 helpers accept. Display and PKR use 2; rates use 8. */
+const MAX_SCALE = 8;
+
+function assertScale(scale: number): void {
+  if (!Number.isInteger(scale) || scale < 0 || scale > MAX_SCALE) {
+    throw new RangeError('Scale must be an integer from 0 to 8');
+  }
+}
+
+function pow10(exponent: number): bigint {
+  let factor = BigInt(1);
+  for (let i = 0; i < exponent; i += 1) factor *= BigInt(10);
+  return factor;
+}
+
+/**
+ * Half-even quotient of a non-negative magnitude and a positive divisor.
+ * An exact halfway remainder keeps the quotient even.
+ */
+function roundHalfEvenMagnitude(magnitude: bigint, divisor: bigint): bigint {
+  const quotient = magnitude / divisor;
+  const twiceRemainder = (magnitude % divisor) * BigInt(2);
+  if (twiceRemainder > divisor || (twiceRemainder === divisor && quotient % BigInt(2) === BigInt(1))) {
+    return quotient + BigInt(1);
+  }
+  return quotient;
+}
+
+function applySign(magnitude: bigint, negative: boolean): bigint {
+  return negative ? -magnitude : magnitude;
+}
+
+/**
+ * Rounds a scale-integer to another scale, half-even.
+ * `value` is an integer at `fromScale` (the number times 10^fromScale).
+ * Raising the scale shifts exactly and does not round.
+ */
+export function roundHalfEven(value: bigint, fromScale: number, toScale: number): bigint {
+  assertScale(fromScale);
+  assertScale(toScale);
+  if (toScale >= fromScale) return value * pow10(toScale - fromScale);
+  const negative = value < ZERO;
+  const magnitude = negative ? -value : value;
+  return applySign(roundHalfEvenMagnitude(magnitude, pow10(fromScale - toScale)), negative);
+}
+
+/**
+ * Divides two scale-integers and rounds the quotient half-even at `resultScale`.
+ * A zero denominator throws `RangeError`.
+ */
+export function divideToScale(
+  numerator: bigint,
+  numeratorScale: number,
+  denominator: bigint,
+  denominatorScale: number,
+  resultScale: number,
+): bigint {
+  assertScale(numeratorScale);
+  assertScale(denominatorScale);
+  assertScale(resultScale);
+  if (denominator === ZERO) throw new RangeError('Cannot divide by zero');
+  const negative = (numerator < ZERO) !== (denominator < ZERO);
+  const dividend = (numerator < ZERO ? -numerator : numerator) * pow10(denominatorScale + resultScale);
+  const divisor = (denominator < ZERO ? -denominator : denominator) * pow10(numeratorScale);
+  return applySign(roundHalfEvenMagnitude(dividend, divisor), negative);
+}
+
+/** Multiplies two scale-integers and rounds the product half-even at `resultScale`. */
+export function multiplyToScale(a: bigint, aScale: number, b: bigint, bScale: number, resultScale: number): bigint {
+  assertScale(aScale);
+  assertScale(bScale);
+  assertScale(resultScale);
+  const negative = (a < ZERO) !== (b < ZERO);
+  const product = (a < ZERO ? -a : a) * (b < ZERO ? -b : b);
+  const exactScale = aScale + bScale;
+  if (resultScale >= exactScale) return applySign(product * pow10(resultScale - exactScale), negative);
+  return applySign(roundHalfEvenMagnitude(product, pow10(exactScale - resultScale)), negative);
+}
+
+/** Decimal text of a scale-integer, with exactly `scale` fractional digits. Scale 0 has no decimal point. */
+export function formatScaled(value: bigint, scale: number): string {
+  assertScale(scale);
+  const negative = value < ZERO;
+  const magnitude = negative ? -value : value;
+  const factor = pow10(scale);
+  const whole = magnitude / factor;
+  const sign = negative && magnitude !== ZERO ? '-' : '';
+  if (scale === 0) return `${sign}${whole.toString()}`;
+  const fraction = (magnitude % factor).toString().padStart(scale, '0');
+  return `${sign}${whole.toString()}.${fraction}`;
 }
